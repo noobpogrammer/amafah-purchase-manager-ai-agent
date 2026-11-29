@@ -47,7 +47,7 @@ class MultiItemBridgeTest(unittest.TestCase):
         persist.assert_called_once()
         self.assertEqual(len(persist.call_args.args[0].items), 2)
 
-    def test_ambiguous_item_saves_draft_without_recording(self):
+    def test_ambiguous_item_saves_draft_and_records_verified_items(self):
         parsed = {
             "status": "CLARIFICATION_REQUIRED",
             "resolved_items": [{"candidate_rfq_id": "a", "price": 15}],
@@ -60,7 +60,7 @@ class MultiItemBridgeTest(unittest.TestCase):
         }
         with patch.object(bridge, "parse_multi_item_quotes", return_value=parsed), \
              patch.object(bridge, "save_pending_commercial_draft", return_value={"draft": {"id": "draft-id"}}) as save, \
-             patch.object(bridge, "record_multi_item_quotes") as persist:
+             patch.object(bridge, "_record_supplier_quote_lines", return_value={"inserted": 1}) as persist:
             response = self.client.post("/openclaw/process-multi-item-message", headers=self.headers, json=self.sample())
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["status"], "CLARIFICATION_REQUIRED")
@@ -69,7 +69,10 @@ class MultiItemBridgeTest(unittest.TestCase):
         facts = save.call_args.args[0].extracted_facts
         self.assertEqual(facts["resolved_items"][0]["price"], 15)
         self.assertEqual(facts["unresolved_items"][0]["price"], 45)
-        persist.assert_not_called()
+        self.assertEqual(response.json()["recording"]["inserted"], 1)
+        persist.assert_called_once()
+        self.assertEqual(persist.call_args.args[0].items, parsed["resolved_items"])
+        self.assertFalse(persist.call_args.kwargs["complete"])
 
     def test_requires_persisted_source_message_id(self):
         payload = self.sample()

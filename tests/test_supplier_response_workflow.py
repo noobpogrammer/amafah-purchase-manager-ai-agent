@@ -63,3 +63,128 @@ def test_batch_clarification_uses_saved_subsequent_supplier_answer():
         req.message='Item 2 AED99'
         with pytest.raises(bridge.HTTPException):
             bridge._saved_clarification_evidence(req)
+
+
+@pytest.mark.parametrize("reply", [
+    "Yes, the same as before.",
+    "I can supply the whole order at 25.50 each with the same delivery.",
+    "Only two left. The price I mentioned still stands.",
+])
+def test_quote_analysis_sees_supplier_history_for_any_reply(reply):
+    links = [{"rfqs": {"id": rfq, "client_id": "buyer"}} for rfq in ("fans", "lights")]
+    history = [
+        {"id": "oversized", "direction": "inbound", "body": "x" * 7000},
+        {"id": "inbound", "direction": "inbound", "body": "AED 26 after four days"},
+        {"id": "sent", "direction": "outbound", "status": "sent", "body": "Can you supply all ten?"},
+        {"id": "uncertain", "direction": "outbound", "status": "unknown", "body": "Can you supply eight?"},
+    ]
+    req = bridge.MultiItemSupplierQuoteRequest(
+        client_id="buyer", supplier_id="supplier", message=reply, source_message_id="source",
+    )
+    with (
+        patch.object(bridge, "_require_openclaw_key"),
+        patch.object(bridge, "_get_supplier_for_client"),
+        patch.object(bridge.db, "get_open_rfqs_for_supplier", return_value=links),
+        patch.object(bridge, "_invitation_evidence", return_value=[]),
+        patch.object(bridge.db, "supabase") as database,
+        patch.object(bridge.db, "get_supplier_conversation_history", return_value=history) as load_history,
+        patch.object(bridge, "_request_openclaw_analysis", return_value={"items": []}) as analyze,
+    ):
+        source = database.table.return_value.select.return_value
+        for _ in range(3):
+            source = source.eq.return_value
+        source.limit.return_value.execute.return_value.data = []
+        source = source.eq.return_value
+        source.limit.return_value.execute.return_value.data = [{"created_at": "2026-11-16T12:00:00Z"}]
+        bridge.parse_multi_item_quotes(req, "test")
+
+    assert load_history.call_args.args == ("buyer", "supplier")
+    assert load_history.call_args.kwargs["before"] == "2026-11-16T12:00:00Z"
+    payload = analyze.call_args.args[1]
+    assert payload["message"] == reply
+    assert [message["id"] for message in payload["conversation_history"]] == ["inbound", "sent"]
+    assert payload["conversation_history"][1]["body"] == "Can you supply all ten?"
+
+
+@pytest.mark.parametrize("clarified_price, expected_status", [
+    (105, "MULTI_RFQ_RECORDED"),
+    (110, "CLARIFICATION_INCOMPLETE"),
+])
+def test_clarification_records_only_the_remaining_open_item(clarified_price, expected_status):
+    pending = {"product_reference": "item 3", "price": 105, "quantity": 2}
+    links = [{"rfqs": {"id": "fan", "client_id": "c", "product_name": "48-inch fan"}}]
+    req = bridge.MultiItemSupplierQuoteRequest(
+        client_id="c", supplier_id="s", message="Two other quotes and item 3 at 105 for 2",
+        source_message_id="original", clarification_source_message_id="answer",
+    )
+    with (
+        patch.object(bridge, "_require_openclaw_key"),
+        patch.object(bridge, "_get_supplier_for_client"),
+        patch.object(bridge.db, "get_open_rfqs_for_supplier", return_value=links),
+        patch.object(bridge, "_saved_clarification_evidence", return_value={"message": "I meant the 48-inch fan"}),
+        patch.object(bridge, "_invitation_evidence", return_value=[]),
+        patch.object(bridge, "_quote_conversation_history", return_value=[]),
+        patch.object(bridge.db, "supabase") as database,
+        patch.object(bridge, "_request_openclaw_analysis", return_value={"items": [{
+            "candidate_rfq_id": "fan", "price": clarified_price, "quantity": 2, "confidence": 1,
+        }]}) as analyze,
+        patch.object(bridge, "_record_supplier_quote_lines", return_value={"inserted": 1}) as record,
+    ):
+        draft = database.table.return_value.select.return_value
+        for _ in range(3):
+            draft = draft.eq.return_value
+        draft.limit.return_value.execute.return_value.data = [{
+            "status": "awaiting_rfq_resolution",
+            "candidate_rfq_ids": ["panel", "flood", "fan"],
+            "extracted_facts": {"unresolved_items": [pending]},
+        }]
+        result = bridge.process_multi_item_message(req, "test")
+
+    assert result["status"] == expected_status
+    assert analyze.call_args.args[1]["clarification_evidence"]["unresolved_items"] == [pending]
+    if clarified_price == 105:
+        assert [line["candidate_rfq_id"] for line in record.call_args.args[0].items] == ["fan"]
+        assert record.call_args.kwargs == {"complete": True, "answer_id": "answer", "pending_items": [pending]}
+    else:
+        record.assert_not_called()
+
+
+@pytest.mark.parametrize("include_unanswered", [True, False])
+def test_one_clarification_records_the_answered_product_and_keeps_the_other_open(include_unanswered):
+    fan = {"product_reference": "first", "price": 105, "quantity": 2}
+    light = {"product_reference": "second", "price": 26, "delivery_time": "after four days"}
+    request = bridge.MultiItemSupplierQuoteRequest(
+        client_id="buyer", supplier_id="supplier", source_message_id="original",
+        clarification_source_message_id="answer", message="First 105 for two. Second 26 after four days.",
+    )
+    extracted = [{**fan, "confidence": 1, "candidate_rfq_id": "fans"}]
+    if include_unanswered:
+        extracted.append({**light, "confidence": 0})
+    links = [{"rfqs": {"id": product, "client_id": "buyer"}} for product in ("fans", "lights")]
+    with (
+        patch.object(bridge, "_require_openclaw_key"),
+        patch.object(bridge, "_get_supplier_for_client"),
+        patch.object(bridge.db, "get_open_rfqs_for_supplier", return_value=links),
+        patch.object(bridge.db, "is_client_automation_paused", return_value=False),
+        patch.object(bridge, "_saved_clarification_evidence", return_value={"message": "First was the fans"}),
+        patch.object(bridge, "_invitation_evidence", return_value=[]),
+        patch.object(bridge, "_quote_conversation_history", return_value=[]),
+        patch.object(bridge, "_request_openclaw_analysis", return_value={"items": extracted}),
+        patch.object(bridge.db, "supabase") as database,
+        patch.object(reviews, "ensure_quantity_reviews"),
+    ):
+        lookup = database.table.return_value.select.return_value
+        for _ in range(3):
+            lookup = lookup.eq.return_value
+        lookup.limit.return_value.execute.return_value.data = [{
+            "id": "draft", "status": "awaiting_rfq_resolution",
+            "candidate_rfq_ids": ["fans", "lights"],
+            "extracted_facts": {"unresolved_items": [fan, light]},
+        }]
+        database.rpc.return_value.execute.return_value.data = {
+            "status": "recorded", "quotes": [{"rfq_id": "fans"}], "unresolved_items": [light],
+        }
+        result = bridge.process_multi_item_message(request, "test")
+    assert result["status"] == "CLARIFICATION_REQUIRED"
+    assert result["recording"]["quotes"] == [{"rfq_id": "fans"}]
+    assert result["unresolved_items"] == [light]
