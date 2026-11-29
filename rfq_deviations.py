@@ -27,3 +27,10 @@ def apply_permissions(rfq, offer, approvals):
     if "delivery" in approved:
         result.update(delivery_flexible=True, max_delivery_days=deadline_days(offer))
     return result
+
+
+def legacy_quantity_approved(client_id, supplier_id, rfq_id, offer):
+    return db.supabase.rpc("legacy_quantity_approval_matches", {
+        "p_client_id": client_id, "p_rfq_id": rfq_id, "p_supplier_id": supplier_id,
+        "p_quote_id": offer["id"], "p_offer": snapshot(offer),
+    }).execute().data is True

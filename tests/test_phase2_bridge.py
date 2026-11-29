@@ -59,7 +59,7 @@ class MultiItemBridgeTest(unittest.TestCase):
             "bundle_id": "quoted-bundle",
         }
         with patch.object(bridge, "parse_multi_item_quotes", return_value=parsed), \
-             patch.object(bridge, "save_pending_commercial_draft", return_value={"draft": {"id": "draft-id"}}) as save, \
+             patch.object(bridge, "_save_partial_supplier_reply", return_value={"draft": {"id": "draft-id"}, "recording": {"inserted": 1}}) as save, \
              patch.object(bridge, "_record_supplier_quote_lines", return_value={"inserted": 1}) as persist:
             response = self.client.post("/openclaw/process-multi-item-message", headers=self.headers, json=self.sample())
         self.assertEqual(response.status_code, 200, response.text)
@@ -70,9 +70,7 @@ class MultiItemBridgeTest(unittest.TestCase):
         self.assertEqual(facts["resolved_items"][0]["price"], 15)
         self.assertEqual(facts["unresolved_items"][0]["price"], 45)
         self.assertEqual(response.json()["recording"]["inserted"], 1)
-        persist.assert_called_once()
-        self.assertEqual(persist.call_args.args[0].items, parsed["resolved_items"])
-        self.assertFalse(persist.call_args.kwargs["complete"])
+        persist.assert_not_called()  # The draft RPC also records the verified lines.
 
     def test_requires_persisted_source_message_id(self):
         payload = self.sample()

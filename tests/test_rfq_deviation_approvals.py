@@ -32,3 +32,36 @@ def test_after_four_days_meets_day_five_and_open_ended_wording_needs_clarificati
     assert validate_terms(rfq, offer, proposal) is None
     assert deviation_reviews({**rfq, "required_delivery_days": 4}, offer) == ["delivery"]
     assert current("sometime after four days")["resolved_delivery_days"] is None
+
+
+def test_maximum_without_a_requested_day_still_allows_buyer_review():
+    rfq = {"delivery_flexible": True, "max_delivery_days": 4, "require_delivery_deviation_approval": False}
+    assert deviation_reviews(rfq, {"resolved_delivery_days": 4}) == []
+    assert deviation_reviews(rfq, {"resolved_delivery_days": 5}) == ["delivery"]
+
+
+@pytest.mark.parametrize("action", ["instruct", "decline"])
+def test_buyer_can_respond_to_a_shortfall_without_authorizing_a_purchase(action):
+    import asyncio
+    from unittest.mock import AsyncMock, patch
+    import main
+    import buyer_quote_reviews
+
+    offer = {"id": "q", "supplier_id": "s", "quantity": 8, "price": 24, "delivery_time": "3 days"}
+    payload = main.DeviationApproval(action=action, instruction="Ask when the other two will be ready.",
+                                     offer_snapshot=buyer_quote_reviews.snapshot(offer))
+    buyer = {"id": "u", "client_id": "c", "role": "admin"}
+    with (patch.object(main.db, "get_rfq_by_id", return_value={"status": "active", "quantity": 10}),
+          patch.object(main.db, "get_quotes_for_rfq", return_value=[offer]),
+          patch.object(main.db, "get_rfq_negotiation_constraints", return_value=[]),
+          patch.object(main.db, "supabase") as database,
+          patch.object(buyer_quote_reviews, "queue", return_value={"id": "review"}),
+          patch.object(main, "decide_final_offer", new_callable=AsyncMock, return_value={"queued": True}) as decide):
+        assert asyncio.run(main.approve_deviation("r", "q", payload, buyer)) == {"queued": True}
+        database.rpc.assert_not_called()
+        if action == "instruct":
+            saved = database.table.return_value.upsert.call_args.args[0]
+            assert payload.instruction in saved["metadata"]["operator_instruction"]["instruction"]
+            assert saved["metadata"]["offer_snapshot"] == payload.offer_snapshot
+        else:
+            assert decide.await_args.args[2].decision == "decline"

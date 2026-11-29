@@ -78,6 +78,11 @@ def deviation_reviews(rfq, offer):
         return []
     needed = []
     qty, wanted = offer.get("quantity"), rfq.get("quantity")
+    if qty is not None and wanted is None and (
+        (rfq.get("quantity_min") is not None and qty < rfq["quantity_min"]) or
+        (rfq.get("quantity_max") is not None and qty > rfq["quantity_max"])
+    ):
+        needed.append("quantity")
     if qty is not None and wanted is not None and qty != wanted:
         lower = rfq.get("quantity_min")
         upper = rfq.get("quantity_max")
@@ -86,8 +91,10 @@ def deviation_reviews(rfq, offer):
         if rfq.get("require_quantity_deviation_approval", True) or not inside:
             needed.append("quantity")
     days, deadline = deadline_days(offer), rfq.get("required_delivery_days")
+    maximum = rfq.get("max_delivery_days")
+    if days is not None and deadline is None and maximum is not None and days > maximum:
+        needed.append("delivery")
     if days is not None and deadline is not None and days > deadline:
-        maximum = rfq.get("max_delivery_days")
         inside = rfq.get("delivery_flexible") and maximum is not None and days <= maximum
         if rfq.get("require_delivery_deviation_approval", True) or not inside:
             needed.append("delivery")

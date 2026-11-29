@@ -51,27 +51,27 @@ declare r public.rfqs%rowtype; limits jsonb; required text[] := '{}';
   qty integer := (p_offer->>'quantity')::integer; days integer := (p_offer->>'resolved_delivery_days')::integer;
 begin
   select * into strict r from public.rfqs where id=p_rfq_id and client_id=p_client_id;
-  if qty <> r.quantity then
+  if qty is not null and (r.quantity is null or qty <> r.quantity) then
     select constraints into limits from public.rfq_negotiation_constraints
       where rfq_id=r.id and client_id=p_client_id and dimension='quantity' and status='authorized';
     if not found and (to_jsonb(r)->>'quantity_flexible')::boolean then
       limits := jsonb_build_object('min',to_jsonb(r)->'quantity_min','max',to_jsonb(r)->'quantity_max');
     end if;
-    if r.require_quantity_deviation_approval or coalesce(limits->>'min',limits->>'max') is null or
-       qty not between coalesce((limits->>'min')::integer,r.quantity) and coalesce((limits->>'max')::integer,r.quantity) then
+    if (r.quantity is not null and (r.require_quantity_deviation_approval or coalesce(limits->>'min',limits->>'max') is null)) or
+       qty < coalesce((limits->>'min')::integer,r.quantity) or qty > coalesce((limits->>'max')::integer,r.quantity) then
       required := array_append(required,'quantity');
     end if;
   end if;
   if p_offer#>>'{delivery_term,relation}'='after' and p_offer#>>'{delivery_term,unit}'='calendar_days' then
     days := days+1;
   end if;
-  if days > r.required_delivery_days then
+  if days is not null and (r.required_delivery_days is null or days > r.required_delivery_days) then
     select constraints into limits from public.rfq_negotiation_constraints
       where rfq_id=r.id and client_id=p_client_id and dimension='delivery' and status='authorized';
     if not found and (to_jsonb(r)->>'delivery_flexible')::boolean then
       limits := jsonb_build_object('max_days',to_jsonb(r)->'max_delivery_days');
     end if;
-    if r.require_delivery_deviation_approval or limits->>'max_days' is null or days>(limits->>'max_days')::integer then
+    if (r.required_delivery_days is not null and (r.require_delivery_deviation_approval or limits->>'max_days' is null)) or days>(limits->>'max_days')::integer then
       required := array_append(required,'delivery');
     end if;
   end if;
@@ -86,16 +86,30 @@ returns boolean language sql stable set search_path='' as $$
       where field.value is distinct from coalesce(p_offer->field.key,'null'::jsonb)))
 $$;
 
+create function public.legacy_quantity_approval_matches(p_client_id uuid,p_supplier_id uuid,p_rfq_id uuid,p_quote_id uuid,p_offer jsonb)
+returns boolean language sql stable set search_path='' as $$
+  select public.buyer_partial_quantity_authorized(p_client_id,p_supplier_id,p_rfq_id,p_quote_id,(p_offer->>'quantity')::int)
+    and exists(select 1 from public.buyer_final_offer_reviews b where b.client_id=p_client_id
+      and b.quote_id=p_quote_id and b.rfq_id=p_rfq_id and b.supplier_id=p_supplier_id
+      and b.offer_snapshot ? 'term_sources'
+      and not exists(select 1 from jsonb_each(b.offer_snapshot) field
+        where field.value is distinct from coalesce(p_offer->field.key,'null'::jsonb)))
+$$;
+
 create function public.approve_rfq_offer_term(p_client_id uuid,p_rfq_id uuid,p_supplier_id uuid,p_quote_id uuid,
   p_user_id uuid,p_dimension text,p_offer jsonb) returns boolean
 language plpgsql security invoker set search_path='' as $$
 declare required text[]; job uuid := gen_random_uuid();
 begin
   perform 1 from public.rfqs where id=p_rfq_id and client_id=p_client_id and status='active'
-    and (due_by is null or due_by>now()) for update;
+    and (due_by is null or due_by>now() or exists (select 1 from public.negotiation_sessions n
+      where n.client_id=p_client_id and n.rfq_id=p_rfq_id and n.supplier_id=p_supplier_id
+        and n.status in ('active','awaiting_human_review','awaiting_authorization'))) for update;
   if not found or not exists(select 1 from public.profiles where id=p_user_id and client_id=p_client_id and role='admin') then return false; end if;
   if not exists(select 1 from public.quotes q join public.suppliers s on s.id=q.supplier_id
-    where q.id=p_quote_id and q.rfq_id=p_rfq_id and q.supplier_id=p_supplier_id and q.is_available
+    where q.id=p_quote_id and q.rfq_id=p_rfq_id and q.supplier_id=p_supplier_id and q.is_available and not coalesce(q.is_current_accepted,false)
+      and exists(select 1 from public.rfq_suppliers link where link.rfq_id=q.rfq_id and link.supplier_id=q.supplier_id)
+      and not exists(select 1 from public.buyer_final_offer_reviews b where b.quote_id=q.id and b.status in ('authorized','completed') and b.decision='decline')
       and s.client_id=p_client_id and s.is_active and s.deleted_at is null
       and q.price=(p_offer->>'price')::numeric and p_offer->>'id'=q.id::text
       and not exists(select 1 from public.quotes newer where newer.rfq_id=q.rfq_id and newer.supplier_id=q.supplier_id
@@ -109,7 +123,7 @@ begin
     on conflict(quote_id,dimension) do update set offer_snapshot=excluded.offer_snapshot,
       approved_by=excluded.approved_by,approved_at=now();
   if not exists(select 1 from unnest(required) dim where not public.offer_term_approved(p_client_id,p_supplier_id,p_rfq_id,p_quote_id,p_offer,dim)
-      and not (dim='quantity' and public.buyer_partial_quantity_authorized(p_client_id,p_supplier_id,p_rfq_id,p_quote_id,(p_offer->>'quantity')::int))) then
+      and not (dim='quantity' and public.legacy_quantity_approval_matches(p_client_id,p_supplier_id,p_rfq_id,p_quote_id,p_offer))) then
     insert into public.flagged_for_review(client_id,rfq_id,supplier_id,category,status,reason,metadata)
       values(p_client_id,p_rfq_id,p_supplier_id,'requires_business_knowledge','processing','Buyer reviewed supplier terms',
         jsonb_build_object('operator_instruction',jsonb_build_object('id',job,'state','queued','instruction',
@@ -127,7 +141,7 @@ declare dim text; term jsonb;
 begin
   foreach dim in array public.required_rfq_term_approvals(p_client_id,p_rfq_id,p_offer) loop
     if not public.offer_term_approved(p_client_id,p_supplier_id,p_rfq_id,p_quote_id,p_offer,dim) and not
-      (dim='quantity' and public.buyer_partial_quantity_authorized(p_client_id,p_supplier_id,p_rfq_id,p_quote_id,(p_offer->>'quantity')::int)) then return false; end if;
+      (dim='quantity' and public.legacy_quantity_approval_matches(p_client_id,p_supplier_id,p_rfq_id,p_quote_id,p_offer)) then return false; end if;
   end loop;
   if public.valid_offer_delivery_baseline(p_client_id,p_supplier_id,p_rfq_id,p_quote_id,p_offer,p_proposal) then return true; end if;
   term := public.parse_supplier_delivery_term(p_offer#>>'{term_sources,delivery_time,value}');
@@ -183,6 +197,7 @@ begin
     'public.parse_supplier_delivery_term(text)'::regprocedure,
     'public.required_rfq_term_approvals(uuid,uuid,jsonb)'::regprocedure,
     'public.offer_term_approved(uuid,uuid,uuid,uuid,jsonb,text)'::regprocedure,
+    'public.legacy_quantity_approval_matches(uuid,uuid,uuid,uuid,jsonb)'::regprocedure,
     'public.approve_rfq_offer_term(uuid,uuid,uuid,uuid,uuid,text,jsonb)'::regprocedure,
     'public.valid_offer_delivery_acceptance(uuid,uuid,uuid,uuid,jsonb,jsonb)'::regprocedure] loop
     execute format('revoke all on function %s from public,anon,authenticated',proc);

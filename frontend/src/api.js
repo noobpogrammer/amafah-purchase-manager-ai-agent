@@ -637,10 +637,10 @@ export async function decideBuyerFinalOffer(rfqId, reviewId, decision, counterPr
   return result;
 }
 
-export async function approveOfferDeviation(rfqId, quoteId, dimension, snapshot) {
+export async function approveOfferDeviation(rfqId, quoteId, dimension, snapshot, action = "approve", instruction) {
   const response = await authorizedFetch(`/rfq/${encodeURIComponent(rfqId)}/offers/${encodeURIComponent(quoteId)}/approve-deviation`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ dimension, offer_snapshot: snapshot }),
+    body: JSON.stringify({ dimension, offer_snapshot: snapshot, action, instruction }),
   });
   const result = await response.json();
   if (!response.ok) throw new Error(result.detail || 'Could not approve these terms.');

@@ -816,6 +816,8 @@ def activation_gate(
                 "last_quote": (row.get("rfqs") or {}).get("last_quote"),
                 "acceptable_price_max": (row.get("rfqs") or {}).get("acceptable_price_max"),
                 "required_delivery_days": (row.get("rfqs") or {}).get("required_delivery_days"),
+                "require_quantity_deviation_approval": (row.get("rfqs") or {}).get("require_quantity_deviation_approval", True),
+                "require_delivery_deviation_approval": (row.get("rfqs") or {}).get("require_delivery_deviation_approval", True),
                 "quantity_flexible": (row.get("rfqs") or {}).get("quantity_flexible"),
                 "quantity_max": (row.get("rfqs") or {}).get("quantity_max"),
                 "delivery_flexible": (row.get("rfqs") or {}).get("delivery_flexible"),
@@ -962,6 +964,8 @@ def negotiation_context(
             "acceptable_price_min": rfq.get("acceptable_price_min"),
             "acceptable_price_max": rfq.get("acceptable_price_max"),
             "required_delivery_days": rfq.get("required_delivery_days"),
+            "require_quantity_deviation_approval": rfq.get("require_quantity_deviation_approval", True),
+            "require_delivery_deviation_approval": rfq.get("require_delivery_deviation_approval", True),
             "quantity_flexible": rfq.get("quantity_flexible"),
             "quantity_max": rfq.get("quantity_max"),
             "delivery_flexible": rfq.get("delivery_flexible"),
@@ -1133,7 +1137,9 @@ def review_commercial_action(
         policy = price_policy(rfq)
         rfq["acceptable_price_max"] = policy["acceptable_max"]
         effective_offer = _current_offer(req.rfq_id, req.supplier_id, req.quote_id)
-        if effective_offer and effective_offer.get("quantity") != rfq.get("quantity") and buyer_quote_reviews.partial_quantity_authorized(req.client_id, req.supplier_id, req.rfq_id, effective_offer):
+        quantity_permission = (rfq_deviations.legacy_quantity_approved if action in {"accept","confirm","award","accept_quote"}
+                               else buyer_quote_reviews.partial_quantity_authorized)
+        if effective_offer and effective_offer.get("quantity") != rfq.get("quantity") and quantity_permission(req.client_id, req.supplier_id, req.rfq_id, effective_offer):
             rfq = {**rfq, "quantity_flexible": True, "quantity_min": effective_offer["quantity"], "quantity_max": effective_offer["quantity"]}
         active_session = db.get_active_negotiation_session(
             req.client_id,
@@ -1175,7 +1181,7 @@ def review_commercial_action(
         if required:
             approvals = rfq_deviations.approvals_for(req.client_id, req.rfq_id)
             missing = rfq_deviations.pending(rfq, effective_offer, approvals)
-            if "quantity" in missing and buyer_quote_reviews.partial_quantity_authorized(
+            if "quantity" in missing and rfq_deviations.legacy_quantity_approved(
                 req.client_id, req.supplier_id, req.rfq_id, effective_offer
             ):
                 missing.remove("quantity")
@@ -1817,21 +1823,18 @@ def parse_multi_item_quotes(req: MultiItemSupplierQuoteRequest, x_openclaw_key: 
     if req.source_message_id:
         rows = (
             db.supabase.table("pending_commercial_drafts")
-            .select("id,status,candidate_rfq_ids,extracted_facts,answer_source_message_id")
+            .select("id,status,candidate_rfq_ids,extracted_facts,answer_source_message_id,question_claimed_at")
             .eq("client_id", req.client_id).eq("supplier_id", req.supplier_id)
             .eq("source_message_id", req.source_message_id).limit(1).execute()
         ).data or []
         if rows:
             draft = rows[0]
             facts = draft.get("extracted_facts") or {}
-            if draft["status"] != "awaiting_rfq_resolution" or (
-                req.clarification_source_message_id in facts.get("clarification_answers", [])
-            ):
-                return {"status": "ALREADY_HANDLED", "recorded_items": facts.get("recorded_items", [])}
             pending_lines = facts.get("unresolved_items") or []
-            if pending_lines and not clarification:
-                if facts.get("clarification_answers"):
-                    return {"status": "ALREADY_HANDLED", "recorded_items": facts.get("recorded_items", [])}
+            replay = not clarification or req.clarification_source_message_id in facts.get("clarification_answers", [])
+            if draft["status"] != "awaiting_rfq_resolution" or (replay and draft.get("question_claimed_at")):
+                return {"status": "ALREADY_HANDLED", "recorded_items": facts.get("recorded_items", [])}
+            if pending_lines and replay:
                 return {"status": "CLARIFICATION_REQUIRED", "items": [],
                         "resolved_items": facts.get("resolved_items", []), "unresolved_items": pending_lines,
                         "bundle_id": facts.get("bundle_id"),
@@ -1917,6 +1920,18 @@ def parse_multi_item_quotes(req: MultiItemSupplierQuoteRequest, x_openclaw_key: 
 
 
 
+def _save_partial_supplier_reply(req: PendingCommercialDraftRequest):
+    if db.is_client_automation_paused(req.client_id):
+        raise HTTPException(status_code=409, detail="Tenant is in human-only pause mode.")
+    source = _resolve_quote_source(req.client_id, req.supplier_id, req.source_message_id, req.raw_message)
+    if not source:
+        raise HTTPException(status_code=422, detail="A saved inbound source is required.")
+    return db.supabase.rpc("save_supplier_reply_draft", {
+        "p_client_id": req.client_id, "p_supplier_id": req.supplier_id, "p_source_id": source,
+        "p_candidates": req.candidate_rfq_ids, "p_facts": req.extracted_facts,
+    }).execute().data
+
+
 @router.post("/process-multi-item-message")
 def process_multi_item_message(
     req: MultiItemSupplierQuoteRequest,
@@ -1933,7 +1948,7 @@ def process_multi_item_message(
             raise HTTPException(status_code=422, detail="Persist inbound message first and supply its internal message_log UUID.")
         candidate_ids = [str(c["rfq_id"]) for c in parsed.get("candidate_rfqs") or []]
         resolved_items = parsed.get("resolved_items") or []
-        saved = save_pending_commercial_draft(
+        saved = _save_partial_supplier_reply(
             PendingCommercialDraftRequest(
                 client_id=req.client_id,
                 supplier_id=req.supplier_id,
@@ -1948,32 +1963,18 @@ def process_multi_item_message(
                 reply_to_message_id=req.reply_to_message_id,
                 message_kind="multi_rfq_price_list",
             ),
-            x_openclaw_key,
         )
         draft = saved.get("draft") or {}
         if saved.get("outcome") == "ALREADY_HANDLED":
             return {"status": "ALREADY_HANDLED", "draft_id": draft.get("id")}
-        if not req.clarification_source_message_id:
-            facts = draft.get("extracted_facts") or {}
-            if facts.get("clarification_answers"):
-                return {"status": "ALREADY_HANDLED", "draft_id": draft.get("id")}
-            resolved_items = facts.get("resolved_items", resolved_items)
-            parsed["unresolved_items"] = facts.get("unresolved_items", parsed["unresolved_items"])
-        recording = None
-        if resolved_items:
-            recording = _record_supplier_quote_lines(
-                RecordMultiItemQuotesRequest(
-                    client_id=req.client_id,
-                    supplier_id=req.supplier_id,
-                    source_message_id=req.source_message_id,
-                    raw_message=req.message,
-                    items=resolved_items,
-                ),
-                x_openclaw_key,
-                complete=False,
-            )
-            if recording.get("status") == "already_handled":
-                return {"status": "ALREADY_HANDLED", "draft_id": draft.get("id")}
+        facts = draft.get("extracted_facts") or {}
+        parsed["unresolved_items"] = facts.get("unresolved_items", parsed["unresolved_items"])
+        recording = saved.get("recording")
+        for line in (facts.get("recorded_items") or []):
+            buyer_quote_reviews.ensure_quantity_reviews(req.client_id, line["rfq_id"], req.supplier_id)
+        if draft.get("question_claimed_at"):
+            return {"status": "ALREADY_HANDLED", "draft_id": draft["id"]}
+        resolved_items = facts.get("resolved_items", resolved_items)
         return {
             **parsed, "resolved_items": resolved_items, "draft_id": draft.get("id"), "recording": recording,
             "instruction": (
@@ -2040,6 +2041,8 @@ def supplier_context(
                 "acceptable_price_max": rfq.get("acceptable_price_max"),
                 "required_delivery_days": rfq.get("required_delivery_days"),
                 "due_by": rfq.get("due_by"),
+                "require_quantity_deviation_approval": rfq.get("require_quantity_deviation_approval", True),
+                "require_delivery_deviation_approval": rfq.get("require_delivery_deviation_approval", True),
                 "deal_state": "accepted" if accepted else "awaiting_or_negotiating_quote",
                 "supplier_status": link.get("status"),
                 "negotiation_attempts": link.get("negotiation_attempts") or 0,

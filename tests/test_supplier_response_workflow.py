@@ -188,3 +188,29 @@ def test_one_clarification_records_the_answered_product_and_keeps_the_other_open
     assert result["status"] == "CLARIFICATION_REQUIRED"
     assert result["recording"]["quotes"] == [{"rfq_id": "fans"}]
     assert result["unresolved_items"] == [light]
+
+
+def test_replayed_answer_recovers_the_next_unsent_question():
+    req = bridge.MultiItemSupplierQuoteRequest(client_id="buyer", supplier_id="supplier",
+        message="Two offers", source_message_id="original", clarification_source_message_id="answer")
+    remaining = {"product_reference": "other item", "price": 26}
+    draft = {"id": "d", "status": "awaiting_rfq_resolution", "candidate_rfq_ids": ["fan", "light"],
+             "question_claimed_at": None, "extracted_facts": {
+                 "unresolved_items": [remaining], "clarification_answers": ["answer"],
+                 "recorded_items": [{"rfq_id": "fan", "quote_id": "q"}]}}
+    with (patch.object(bridge, "_require_openclaw_key"), patch.object(bridge, "_get_supplier_for_client"),
+          patch.object(bridge.db, "get_open_rfqs_for_supplier", return_value=[]),
+          patch.object(bridge, "_saved_clarification_evidence", return_value={"message": "First was the fan"}),
+          patch.object(bridge.db, "supabase") as database,
+          patch.object(bridge, "_request_openclaw_analysis") as analyze,
+          patch.object(bridge, "_save_partial_supplier_reply", return_value={"draft": draft}),
+          patch.object(reviews, "ensure_quantity_reviews")):
+        lookup = database.table.return_value.select.return_value
+        for _ in range(3):
+            lookup = lookup.eq.return_value
+        lookup.limit.return_value.execute.return_value.data = [draft]
+        result = bridge.process_multi_item_message(req, "test")
+        assert result["status"] == "CLARIFICATION_REQUIRED" and result["unresolved_items"] == [remaining]
+        draft["question_claimed_at"] = "2026-11-16T12:15:00Z"
+        assert bridge.process_multi_item_message(req, "test")["status"] == "ALREADY_HANDLED"
+        analyze.assert_not_called()

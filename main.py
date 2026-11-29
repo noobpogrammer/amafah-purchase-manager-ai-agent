@@ -2002,6 +2002,9 @@ async def current_offers_endpoint(rfq_id: str, current_user=Depends(get_current_
     for offer in offers:
         offer["deviations_to_approve"] = (rfq_deviations.pending(effective_rfq, offer, approvals)
                                           if rfq["status"] == "active" else [])
+        if any(r["quote_id"] == offer["id"] and r.get("decision") == "decline"
+               and r.get("status") in {"authorized", "completed"} for r in reviews):
+            offer["deviations_to_approve"] = []
         if offer["deviations_to_approve"]:
             offer["approval_snapshot"] = buyer_quote_reviews.snapshot(offer)
         old_review = next((r for r in reviews if r["quote_id"] == offer["id"]
@@ -2012,7 +2015,9 @@ async def current_offers_endpoint(rfq_id: str, current_user=Depends(get_current_
 
 
 class DeviationApproval(BaseModel):
-    dimension: Literal["quantity", "delivery"]
+    action: Literal["approve", "decline", "instruct"] = "approve"
+    dimension: Optional[Literal["quantity", "delivery"]] = None
+    instruction: Optional[str] = Field(default=None, max_length=2000)
     offer_snapshot: dict
 
 
@@ -2029,6 +2034,26 @@ async def approve_deviation(rfq_id: str, quote_id: str, payload: DeviationApprov
         raise HTTPException(status_code=409, detail="The offer changed. Review the current terms.")
     effective = apply_constraints(rfq, db.get_rfq_negotiation_constraints(client_id, rfq_id))
     required = rfq_deviations.deviation_reviews(effective, offer)
+    if payload.action != "approve" and required:
+        user_id = current_user.get("id") or current_user.get("user_id")
+        if payload.action == "decline":
+            review = buyer_quote_reviews.queue(client_id, offer["supplier_id"], rfq_id, offer)
+            return await decide_final_offer(rfq_id, review["id"], BuyerFinalOfferDecision(decision="decline"), current_user)
+        instruction = (payload.instruction or "").strip()
+        if not instruction:
+            raise HTTPException(status_code=422, detail="Enter instructions for this offer.")
+        # Use the existing durable operator job. Double-clicking or retrying the same
+        # instruction must not start a second supplier conversation.
+        task = f"Buyer instructions for RFQ {rfq_id}, quote {quote_id}. Recheck the current offer and purchase authority. {instruction}"
+        flag_id = operator_jobs.job_id(client_id, quote_id, json.dumps(payload.offer_snapshot, sort_keys=True) + task)
+        job_id = operator_jobs.job_id(client_id, flag_id, task)
+        db.supabase.table("flagged_for_review").upsert({
+            "id": flag_id, "client_id": client_id, "rfq_id": rfq_id, "supplier_id": offer["supplier_id"],
+            "status": "processing", "category": "requires_business_knowledge", "reason": "Buyer instructions for supplier offer",
+            "metadata": {"buyer_id": user_id, "quote_id": quote_id, "offer_snapshot": payload.offer_snapshot,
+                         "operator_instruction": {"id": job_id, "state": "queued", "instruction": task}},
+        }, on_conflict="id", ignore_duplicates=True).execute()
+        return {"queued": True}
     if payload.dimension not in required:
         raise HTTPException(status_code=409, detail="This term no longer requires approval")
     result = db.supabase.rpc("approve_rfq_offer_term", {
@@ -2069,10 +2094,10 @@ async def decide_final_offer(rfq_id: str, review_id: str, payload: BuyerFinalOff
     if payload.decision == 'accept':
         approvals = rfq_deviations.approvals_for(client_id, rfq_id)
         pending = rfq_deviations.pending(effective_rfq, offer, approvals)
-        if 'delivery' in pending or ('quantity' in pending and not buyer_quote_reviews.partial_quantity_authorized(client_id, review['supplier_id'], rfq_id, offer)):
+        if 'delivery' in pending or ('quantity' in pending and not rfq_deviations.legacy_quantity_approved(client_id, review['supplier_id'], rfq_id, offer)):
             raise HTTPException(status_code=409, detail='Approve the outstanding quantity or delivery terms first')
         effective_rfq = rfq_deviations.apply_permissions(effective_rfq, offer, approvals)
-    if payload.decision=='accept' and (offer.get('quantity') is None or offer.get('resolved_delivery_days') is None or (buyer_quote_reviews.quantity_issue(effective_rfq,offer) and not buyer_quote_reviews.partial_quantity_authorized(client_id,review['supplier_id'],rfq_id,offer))):
+    if payload.decision=='accept' and (offer.get('quantity') is None or offer.get('resolved_delivery_days') is None or (buyer_quote_reviews.quantity_issue(effective_rfq,offer) and not rfq_deviations.legacy_quantity_approved(client_id,review['supplier_id'],rfq_id,offer))):
         raise HTTPException(status_code=409, detail='Resolve quantity permission and missing delivery before accepting')
     from commercial_policy import delivery_authority_issue
     if payload.decision=='accept' and (issue := delivery_authority_issue(effective_rfq, offer)):
