@@ -56,3 +56,27 @@ for (const blocked of [false,true]) {
     else await expect(card.getByRole('button',{name:'Accept AED 44.5'})).toBeEnabled();
   });
 }
+
+test('authorizing quantity leaves delivery for a separate buyer decision', async ({ page }) => {
+  await setupAuthenticatedSession(page, 'admin');
+  const approved = [];
+  const snapshot = { id: mockQuotes[0].id, price: 24, quantity: 8, delivery_time: '4 days' };
+  await page.route('**/rfq/*/current-offers', route => route.fulfill({json:{
+    offers: [{ ...mockQuotes[0], ...snapshot, approval_snapshot: snapshot,
+      deviations_to_approve: ['quantity', 'delivery'].filter(term => !approved.includes(term)) }],
+    price_policy: {}, buyer_reviews: [],
+  }}));
+  await page.route('**/approve-deviation', route => {
+    const decision = route.request().postDataJSON();
+    expect(decision.offer_snapshot).toEqual(snapshot);
+    approved.push(decision.dimension);
+    return route.fulfill({json:{approved: decision.dimension}});
+  });
+  await page.goto('/');
+  await page.getByRole('button', {name: 'Requests & tracking'}).click();
+  const card = page.getByRole('region', {name: 'Offer terms needing buyer approval'});
+  await card.getByRole('button', {name: 'Approve quantity only'}).click();
+  await expect(card.getByRole('button', {name: 'Approve quantity only'})).toHaveCount(0);
+  await expect(card.getByRole('button', {name: 'Approve delivery only'})).toBeEnabled();
+  expect(approved).toEqual(['quantity']);
+});

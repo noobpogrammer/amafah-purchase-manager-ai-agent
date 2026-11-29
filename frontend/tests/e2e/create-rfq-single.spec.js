@@ -111,3 +111,25 @@ test.describe('Create RFQ — Single Mode', () => {
     await expect(page.getByRole('heading', { name: 'Supplier Directory' })).toBeVisible();
   });
 });
+
+test('sends independent buyer approval switches with the RFQ', async ({ page }) => {
+  await setupAuthenticatedSession(page, 'admin');
+  await page.goto('/');
+  await page.getByRole('banner').getByRole('button', { name: 'Create request' }).click();
+  await page.getByRole('button', { name: /Negotiation Flexibility/ }).click();
+  const quantity = page.getByRole('switch', { name: 'Require Buyer Approval for Quantity Deviation' });
+  const delivery = page.getByRole('switch', { name: 'Require Buyer Approval for Delivery Deviation' });
+  await expect(quantity).toBeChecked();
+  await expect(delivery).toBeChecked();
+  await delivery.uncheck();
+  await expect(quantity).toBeChecked();
+  await page.locator('input[placeholder*="Copper Water Pipe"]').fill('Floodlight');
+  await page.locator('input[placeholder*="Type L, ASTM B88"]').fill('60 W');
+  await page.locator('input[placeholder="e.g. 50"]').fill('10');
+  await page.locator('input[placeholder="e.g. 12.50"]').fill('25');
+  const request = page.waitForRequest(req => req.url().includes('/rfq/create') && req.method() === 'POST');
+  await page.getByRole('button', { name: 'Submit & Match Suppliers' }).click();
+  expect((await request).postDataJSON()).toMatchObject({
+    require_quantity_deviation_approval: true, require_delivery_deviation_approval: false,
+  });
+});

@@ -38,6 +38,8 @@ export default function CreateRFQView({ onRFQCreated, setActiveTab, setSelectedR
 
   // Negotiation Flexibility (Collapsible)
   const [showFlexibility, setShowFlexibility] = useState(false);
+  const [requireQuantityApproval, setRequireQuantityApproval] = useState(true);
+  const [requireDeliveryApproval, setRequireDeliveryApproval] = useState(true);
   const [allowQtyFlex, setAllowQtyFlex] = useState(false);
   const [qtyMin, setQtyMin] = useState('');
   const [qtyMax, setQtyMax] = useState('');
@@ -259,6 +261,8 @@ export default function CreateRFQView({ onRFQCreated, setActiveTab, setSelectedR
         acceptable_price_max: acceptablePriceMax ? Number(acceptablePriceMax) : null,
         deadline_hours: deadlineHours,
         required_delivery_days: requiredDeliveryDays ? Number(requiredDeliveryDays) : null,
+        require_quantity_deviation_approval: requireQuantityApproval,
+        require_delivery_deviation_approval: requireDeliveryApproval,
         flexibility: Object.keys(flexibility).length > 0 ? flexibility : null,
       });
 
@@ -869,6 +873,10 @@ export default function CreateRFQView({ onRFQCreated, setActiveTab, setSelectedR
                         />
                         <span>Allow AI to negotiate quantity</span>
                       </label>
+                      <label className="form-label">
+                        <input type="checkbox" role="switch" checked={requireQuantityApproval}
+                          onChange={event => setRequireQuantityApproval(event.target.checked)} /> Require Buyer Approval for Quantity Deviation
+                      </label>
                       {allowQtyFlex && (
                         <div className="form-row" style={{ marginTop: '0.5rem' }}>
                           <div className="form-group">
@@ -904,6 +912,10 @@ export default function CreateRFQView({ onRFQCreated, setActiveTab, setSelectedR
                           onChange={(e) => setAllowDeliveryFlex(e.target.checked)}
                         />
                         <span>Allow AI to negotiate delivery timing</span>
+                      </label>
+                      <label className="form-label">
+                        <input type="checkbox" role="switch" checked={requireDeliveryApproval}
+                          onChange={event => setRequireDeliveryApproval(event.target.checked)} /> Require Buyer Approval for Delivery Deviation
                       </label>
                       {allowDeliveryFlex && (
                         <div className="form-group" style={{ marginTop: '0.5rem', maxWidth: '300px' }}>

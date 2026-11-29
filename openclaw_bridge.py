@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import rfq_deviations
 import buyer_quote_reviews
 import logging
 import math
@@ -23,7 +24,7 @@ from pydantic import BaseModel, Field
 
 import db
 import negotiation_engine
-from commercial_policy import price_policy, price_anomaly, validate_terms, apply_constraints, needs_delivery_approval
+from commercial_policy import price_policy, price_anomaly, validate_terms, apply_constraints, delivery_wording_review
 import requests
 from supplier_message_planner import validate_multi_rfq_quotes, AmbiguousSupplierQuote
 
@@ -1170,15 +1171,24 @@ def review_commercial_action(
     if outcome == "APPROVE" and action in {"accept", "confirm", "award", "accept_quote"} and rfq and rfq.get("acceptable_price_max") is None:
         outcome, feedback = "ESCALATE", "Current RFQ has no authorized maximum; historical benchmarks cannot approve acceptance."
     if outcome == "APPROVE" and rfq and effective_offer and action in {"accept", "confirm", "award", "accept_quote"}:
-        if buyer_quote_reviews.quantity_issue(rfq, effective_offer) and not buyer_quote_reviews.partial_quantity_authorized(req.client_id, req.supplier_id, req.rfq_id, effective_offer):
-            review = buyer_quote_reviews.queue(req.client_id, req.supplier_id, req.rfq_id, effective_offer, kind="quantity")
-            return {"outcome":"BUYER_REVIEW", "approved_message":None, "approval_id":None, "buyer_review_id":review["id"],
-                    "feedback":"Quantity differs from buyer authority. Recorded Quotes contains the buyer's decision. Do not accept or silently assume the full requested quantity."}
+        required = rfq_deviations.deviation_reviews(rfq, effective_offer)
+        if required:
+            approvals = rfq_deviations.approvals_for(req.client_id, req.rfq_id)
+            missing = rfq_deviations.pending(rfq, effective_offer, approvals)
+            if "quantity" in missing and buyer_quote_reviews.partial_quantity_authorized(
+                req.client_id, req.supplier_id, req.rfq_id, effective_offer
+            ):
+                missing.remove("quantity")
+            if missing:
+                return {"outcome": "BUYER_REVIEW", "approved_message": None, "approval_id": None,
+                        "quote_id": effective_offer["id"], "required_approvals": missing,
+                        "feedback": "Buyer approval required in Recorded Quotes for " + " and ".join(missing) + "."}
+            rfq = rfq_deviations.apply_permissions(rfq, effective_offer, approvals)
     if outcome == "APPROVE" and effective_offer and action in {"counter", "counteroffer", "negotiate", "accept", "confirm", "award", "accept_quote"}:
         decisions = buyer_quote_reviews.list_reviews(req.client_id, req.rfq_id)
         if any(row.get("quote_id") == effective_offer["id"] and row.get("decision") == "decline" and row.get("status") in {"authorized", "completed"} for row in decisions):
             outcome, feedback = "REJECT", "The buyer declined this exact offer. Do not accept or counter it."
-    if outcome == "APPROVE" and rfq and effective_offer and action in {"accept", "confirm", "award", "accept_quote"} and needs_delivery_approval(effective_offer):
+    if outcome == "APPROVE" and rfq and effective_offer and action in {"accept", "confirm", "award", "accept_quote"} and delivery_wording_review(rfq, effective_offer):
         rfq['delivery_term_approved'] = buyer_quote_reviews.authorized_accept(req.client_id, req.supplier_id, effective_offer)
         if not rfq['delivery_term_approved']:
             review = buyer_quote_reviews.queue(req.client_id, req.supplier_id, req.rfq_id, effective_offer)

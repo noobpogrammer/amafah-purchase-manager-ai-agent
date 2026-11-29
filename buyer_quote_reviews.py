@@ -38,7 +38,9 @@ def partial_quantity_authorized(client_id, supplier_id, rfq_id, offer):
 def ensure_quantity_reviews(client_id, rfq_id, supplier_id=None):
     from commercial_policy import apply_constraints
     rfq = db.get_rfq_by_id(rfq_id, client_id=client_id)
-    if not rfq or rfq.get('client_id') != client_id or rfq.get('status') != 'active':
+    # RFQs with per-term switches show independent decisions on each saved offer.
+    # Existing quantity review decisions remain valid for their exact quote.
+    if not rfq or "require_quantity_deviation_approval" in rfq or rfq.get('client_id') != client_id or rfq.get('status') != 'active':
         return []
     rfq = apply_constraints(rfq, db.get_rfq_negotiation_constraints(client_id, rfq_id))
     result = []

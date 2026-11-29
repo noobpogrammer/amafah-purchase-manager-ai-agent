@@ -2193,6 +2193,8 @@ def create_rfq_and_match_suppliers(
     required_delivery_days: int = None,
     flexibility: Optional[dict] = None,
     authorized_by: Optional[str] = None,
+    require_quantity_deviation_approval: bool = True,
+    require_delivery_deviation_approval: bool = True,
 ):
     """
     Creates an RFQ and its initial negotiation constraints, then targets suppliers
@@ -2252,6 +2254,8 @@ def create_rfq_and_match_suppliers(
         "p_deadline_hours": deadline_hours,
         "p_required_delivery_days": required_delivery_days,
         "p_constraints": constraints_payload,
+        "p_quantity_approval": require_quantity_deviation_approval,
+        "p_delivery_approval": require_delivery_deviation_approval,
     }
 
     rpc_res = supabase.rpc("create_rfq_with_constraints_rpc", rpc_params).execute()

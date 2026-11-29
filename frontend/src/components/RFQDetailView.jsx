@@ -1,3 +1,4 @@
+import OfferDeviationApproval from './OfferDeviationApproval';
 import FinalOfferReview from './FinalOfferReview';
 import React, { useState, useEffect, useRef } from 'react';
 import { fetchRFQs, fetchRFQDetail, triggerAIRanking, closeRFQ, fetchRFQActivity } from '../api';
@@ -503,6 +504,7 @@ export default function RFQDetailView({
                                 </div>
                                 <span className="price-tag">{q.is_available === false ? "Unavailable" : `AED ${q.price}`}</span>
                               </div>
+                              <OfferDeviationApproval rfq={detailData.rfq} offer={q} isAdmin={isAdmin} onUpdated={() => loadRFQDetail(selectedRfqId)} />
                               <FinalOfferReview key={`${q.id}-review`} review={buyerReview} rfqId={selectedRfqId} target={detailData.rfq.negotiation_price_policy?.preferred_target} maxPrice={detailData.rfq.negotiation_price_policy?.acceptable_max} requestedQuantity={detailData.rfq.quantity} isAdmin={isAdmin} onUpdated={() => loadRFQDetail(selectedRfqId)} />
                               <div className="quote-body">
                                 <p><strong>Quantity:</strong> {q.quantity == null ? "Not confirmed" : `${q.quantity} available`} · Requested: {detailData.rfq.quantity ?? "—"}</p>

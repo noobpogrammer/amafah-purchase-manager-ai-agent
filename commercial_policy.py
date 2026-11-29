@@ -34,6 +34,8 @@ def delivery_term(value):
     """Parse a stated duration without turning a lower bound into a deadline."""
     raw = str(value or '').strip()
     text = re.sub(r'\s+', ' ', raw.lower())
+    numbers = "zero one two three four five six seven eight nine ten".split()
+    text = re.sub(r"\b(" + "|".join(numbers) + r")\b", lambda m: str(numbers.index(m[0])), text)
     match = re.fullmatch(r'(?:delivery:?\s+)?(?:(within|after|in)\s*)?(\d+)\s*(?:(working|business)\s+)?days?(?:\s+delivery)?', text)
     if match:
         return {'relation': 'after' if match[1] == 'after' else 'within' if match[1] == 'within' else 'exact',
@@ -55,13 +57,50 @@ def needs_delivery_approval(offer):
     return bool(term and (term['relation'] == 'after' or term['unit'] == 'business_days'))
 
 
+def deadline_days(offer):
+    """For deadline comparisons the buyer counts 'after N days' as day N+1."""
+    term = offer.get("delivery_term") or {}
+    if term.get("relation") == "after" and term.get("unit") == "calendar_days":
+        return term["days"] + 1
+    return offer.get("resolved_delivery_days")
+
+
+def delivery_wording_review(rfq, offer):
+    term = offer.get("delivery_term") or {}
+    return needs_delivery_approval(offer) and (
+        term.get("unit") == "business_days" or rfq.get("required_delivery_days") is None
+    )
+
+
+def deviation_reviews(rfq, offer):
+    """Return just the stated terms that need a buyer decision for this RFQ."""
+    if not offer.get("is_available", True) or offer.get("is_current_accepted"):
+        return []
+    needed = []
+    qty, wanted = offer.get("quantity"), rfq.get("quantity")
+    if qty is not None and wanted is not None and qty != wanted:
+        lower = rfq.get("quantity_min")
+        upper = rfq.get("quantity_max")
+        inside = (rfq.get("quantity_flexible") and (lower is not None or upper is not None)
+                  and (lower if lower is not None else wanted) <= qty <= (upper if upper is not None else wanted))
+        if rfq.get("require_quantity_deviation_approval", True) or not inside:
+            needed.append("quantity")
+    days, deadline = deadline_days(offer), rfq.get("required_delivery_days")
+    if days is not None and deadline is not None and days > deadline:
+        maximum = rfq.get("max_delivery_days")
+        inside = rfq.get("delivery_flexible") and maximum is not None and days <= maximum
+        if rfq.get("require_delivery_deviation_approval", True) or not inside:
+            needed.append("delivery")
+    return needed
+
+
 def delivery_authority_issue(rfq, offer):
     if offer.get('resolved_delivery_days') is None:
         return 'Supplier delivery terms are not yet clear.'
     cap = rfq.get('max_delivery_days') if rfq.get('delivery_flexible') else rfq.get('required_delivery_days')
-    if needs_delivery_approval(offer) and cap is not None:
+    if delivery_wording_review(rfq, offer) and cap is not None:
         return 'The stated delivery term does not guarantee arrival by your delivery deadline.'
-    if cap is not None and offer['resolved_delivery_days'] > cap:
+    if cap is not None and deadline_days(offer) > cap:
         return 'Delivery is outside buyer authority.'
     return None
 
@@ -116,7 +155,7 @@ def validate_terms(rfq, offer, proposal):
     if needs_delivery_approval(offer):
         if proposal.get('delivery_term') != offer['delivery_term']:
             return 'Preserve the exact structured supplier delivery term in proposal.delivery_term.'
-        if not rfq.get('delivery_term_approved'):
+        if delivery_wording_review(rfq, offer) and not rfq.get('delivery_term_approved'):
             return 'Buyer approval of the exact stated delivery term is required.'
     elif 'delivery_term' in proposal and proposal['delivery_term'] != offer.get('delivery_term'):
         return 'Delivery wording differs from the current offer.'

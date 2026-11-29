@@ -6,6 +6,7 @@ FastAPI owns procurement state, policy, persistence, scheduling, and operator AP
 
 import operator_jobs
 import supplier_notices
+import rfq_deviations
 import buyer_quote_reviews
 import asyncio
 import csv
@@ -17,7 +18,7 @@ import re
 import traceback
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone, timedelta
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 import math
 import docx
@@ -204,6 +205,8 @@ class RFQCreateRequest(BaseModel):
     deadline_hours: int = Field(..., gt=0)
     required_delivery_days: Optional[int] = None
     flexibility: Optional[dict] = None
+    require_quantity_deviation_approval: bool = True
+    require_delivery_deviation_approval: bool = True
 
     @field_validator("product_name", "specs")
     @classmethod
@@ -1212,6 +1215,8 @@ async def create_rfq_endpoint(req: RFQCreateRequest, current_user=Depends(get_cu
         "quantity": req.quantity,
         "required_delivery_days": req.required_delivery_days,
         "flexibility": req.flexibility,
+        "require_quantity_deviation_approval": req.require_quantity_deviation_approval,
+        "require_delivery_deviation_approval": req.require_delivery_deviation_approval,
         "authorized_by": current_user.get("id"),
     }
     if req.last_quote is not None:
@@ -1989,9 +1994,51 @@ async def current_offers_endpoint(rfq_id: str, current_user=Depends(get_current_
     from commercial_policy import delivery_authority_issue
     effective_rfq = apply_constraints(rfq, db.get_rfq_negotiation_constraints(current_user.get("client_id"), rfq_id))
     reviews = buyer_quote_reviews.list_reviews(current_user.get("client_id"), rfq_id)
+    approvals = rfq_deviations.approvals_for(current_user["client_id"], rfq_id)
     for review in reviews:
-        review['acceptance_blocker'] = delivery_authority_issue(effective_rfq, review['offer_snapshot'])
-    return {"rfq_id": rfq_id, "buyer_reviews": reviews, "offers": db.get_quotes_for_rfq(rfq_id, include_unavailable=True), "price_policy": price_policy(apply_constraints(rfq, db.get_rfq_negotiation_constraints(current_user.get("client_id"), rfq_id)))}
+        effective = rfq_deviations.apply_permissions(effective_rfq, review["offer_snapshot"], approvals)
+        review["acceptance_blocker"] = delivery_authority_issue(effective, review["offer_snapshot"])
+    offers = db.get_quotes_for_rfq(rfq_id, include_unavailable=True)
+    for offer in offers:
+        offer["deviations_to_approve"] = (rfq_deviations.pending(effective_rfq, offer, approvals)
+                                          if rfq["status"] == "active" else [])
+        if offer["deviations_to_approve"]:
+            offer["approval_snapshot"] = buyer_quote_reviews.snapshot(offer)
+        old_review = next((r for r in reviews if r["quote_id"] == offer["id"]
+                           and r.get("partial_quantity_approved") and r["offer_snapshot"] == buyer_quote_reviews.snapshot(offer)), None)
+        if old_review and "quantity" in offer["deviations_to_approve"]:
+            offer["deviations_to_approve"].remove("quantity")
+    return {"rfq_id": rfq_id, "buyer_reviews": reviews, "offers": offers, "price_policy": price_policy(effective_rfq)}
+
+
+class DeviationApproval(BaseModel):
+    dimension: Literal["quantity", "delivery"]
+    offer_snapshot: dict
+
+
+@app.post("/rfq/{rfq_id}/offers/{quote_id}/approve-deviation")
+async def approve_deviation(rfq_id: str, quote_id: str, payload: DeviationApproval, current_user=Depends(get_current_user)):
+    if current_user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Buyer administrator approval required")
+    client_id = current_user["client_id"]
+    rfq = db.get_rfq_by_id(rfq_id, client_id=client_id)
+    if not rfq or rfq.get("status") != "active":
+        raise HTTPException(status_code=409, detail="This RFQ is no longer open")
+    offer = next((q for q in db.get_quotes_for_rfq(rfq_id) if q["id"] == quote_id), None)
+    if not offer or buyer_quote_reviews.snapshot(offer) != payload.offer_snapshot:
+        raise HTTPException(status_code=409, detail="The offer changed. Review the current terms.")
+    effective = apply_constraints(rfq, db.get_rfq_negotiation_constraints(client_id, rfq_id))
+    required = rfq_deviations.deviation_reviews(effective, offer)
+    if payload.dimension not in required:
+        raise HTTPException(status_code=409, detail="This term no longer requires approval")
+    result = db.supabase.rpc("approve_rfq_offer_term", {
+        "p_client_id": client_id, "p_rfq_id": rfq_id, "p_supplier_id": offer["supplier_id"],
+        "p_quote_id": quote_id, "p_user_id": current_user.get("id") or current_user.get("user_id"),
+        "p_dimension": payload.dimension, "p_offer": payload.offer_snapshot,
+    }).execute().data
+    if not result:
+        raise HTTPException(status_code=409, detail="The offer changed. Reload before approving.")
+    return {"approved": payload.dimension}
 
 
 class BuyerFinalOfferDecision(BaseModel):
@@ -2019,6 +2066,12 @@ async def decide_final_offer(rfq_id: str, review_id: str, payload: BuyerFinalOff
         raise HTTPException(status_code=422, detail='Partial supply decision requires a quantity review')
     if payload.decision=='decline' and payload.counter_price is not None:
         raise HTTPException(status_code=422, detail='Decline cannot include a counter price')
+    if payload.decision == 'accept':
+        approvals = rfq_deviations.approvals_for(client_id, rfq_id)
+        pending = rfq_deviations.pending(effective_rfq, offer, approvals)
+        if 'delivery' in pending or ('quantity' in pending and not buyer_quote_reviews.partial_quantity_authorized(client_id, review['supplier_id'], rfq_id, offer)):
+            raise HTTPException(status_code=409, detail='Approve the outstanding quantity or delivery terms first')
+        effective_rfq = rfq_deviations.apply_permissions(effective_rfq, offer, approvals)
     if payload.decision=='accept' and (offer.get('quantity') is None or offer.get('resolved_delivery_days') is None or (buyer_quote_reviews.quantity_issue(effective_rfq,offer) and not buyer_quote_reviews.partial_quantity_authorized(client_id,review['supplier_id'],rfq_id,offer))):
         raise HTTPException(status_code=409, detail='Resolve quantity permission and missing delivery before accepting')
     from commercial_policy import delivery_authority_issue

@@ -27,7 +27,7 @@ export default function FinalOfferReview({ review, rfqId, target, maxPrice, requ
     <p>AED {offer.price} per unit · {offer.quantity == null ? 'Quantity unconfirmed' : `${offer.quantity} units`} · {statedDelivery || (offer.resolved_delivery_days == null ? 'Delivery unconfirmed' : `${offer.resolved_delivery_days} days`)}</p>
     <p className="final-offer-help">{target != null ? `Your target is AED ${target}. ` : ''}{quantityReview ? `You requested ${requestedQuantity ?? 'more'} units. Should the agent consider the ${offer.quantity} available pieces? This does not accept the price or confirm a purchase.` : 'Should the agent accept this quote or negotiate again?'}</p>
     {pending && <>
-      {offer.delivery_term?.relation === 'after' && <p className="final-offer-help">Accepting approves “{statedDelivery}”. This gives no guaranteed latest arrival date.</p>}
+      {offer.delivery_term?.relation === 'after' && <p className="final-offer-help">{offer.delivery_term.unit === 'calendar_days' ? `For your deadline, “${statedDelivery}” counts as day ${offer.delivery_term.days + 1}.` : `Supplier stated “${statedDelivery}” in business days.`}</p>}
       {review.acceptance_blocker && <p role="note">{review.acceptance_blocker}</p>}
       <div className="final-offer-actions">
         {quantityReview ? <button className="btn btn-primary" disabled={!isAdmin || busy} onClick={() => decide('partial')}>Consider {offer.quantity} pieces</button> : <button className="btn btn-primary" disabled={!isAdmin || busy || Boolean(review.acceptance_blocker) || offer.quantity == null || offer.resolved_delivery_days == null || maxPrice == null || Number(offer.price) > Number(maxPrice)} onClick={() => decide('accept')}>{busy ? 'Saving…' : `Accept AED ${offer.price}`}</button>}

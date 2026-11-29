@@ -139,6 +139,8 @@ export async function createRFQ(payload) {
       acceptable_price_max: payload.acceptable_price_max !== undefined && payload.acceptable_price_max !== null && payload.acceptable_price_max !== '' ? Number(payload.acceptable_price_max) : null,
       deadline_hours: payload.deadline_hours ? parseInt(payload.deadline_hours) : 24,
       required_delivery_days: payload.required_delivery_days !== undefined && payload.required_delivery_days !== null && payload.required_delivery_days !== '' ? parseInt(payload.required_delivery_days) : null,
+      require_quantity_deviation_approval: payload.require_quantity_deviation_approval ?? true,
+      require_delivery_deviation_approval: payload.require_delivery_deviation_approval ?? true,
       flexibility: payload.flexibility || null,
     }),
   });
@@ -632,5 +634,15 @@ export async function decideBuyerFinalOffer(rfqId, reviewId, decision, counterPr
   });
   const result = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(result.detail || 'Could not save buyer decision');
+  return result;
+}
+
+export async function approveOfferDeviation(rfqId, quoteId, dimension, snapshot) {
+  const response = await authorizedFetch(`/rfq/${encodeURIComponent(rfqId)}/offers/${encodeURIComponent(quoteId)}/approve-deviation`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ dimension, offer_snapshot: snapshot }),
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.detail || 'Could not approve these terms.');
   return result;
 }
