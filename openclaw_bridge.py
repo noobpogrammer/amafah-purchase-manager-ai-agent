@@ -1802,19 +1802,35 @@ def _sent_clarification_question(req, draft, answer):
     if not intents:
         return None
     intent = intents[0]
-    # A bare acknowledgement can only refer to the latest turn. Even a later
-    # unconfirmed outbound message makes the supplier's intended question uncertain.
-    messages = (db.supabase.table("message_log").select("id,body,status,direction,created_at")
+    def conversation():
+        return (db.supabase.table("message_log").select("id,body,status,direction,created_at")
                 .eq("client_id", req.client_id).eq("supplier_id", req.supplier_id)
-                .gte("created_at", intent["created_at"]).lt("created_at", answer["created_at"])
-                .order("created_at", desc=True).limit(2).execute()).data or []
-    if not messages or (len(messages) == 2 and messages[0]["created_at"] == messages[1]["created_at"]):
-        return None
-    last = messages[0]
-    body = (last.get("body") or "").strip()
-    if (last.get("direction") == "outbound" and last.get("status") == "sent"
-            and body.removeprefix("[Procurement Agent]").strip() == intent["approved_message"].strip().removeprefix("[Procurement Agent]").strip()):
-        return {"id": last["id"], "body": last["body"]}
+                .gte("created_at", intent["created_at"]).lt("created_at", answer["created_at"]))
+
+    if req.reply_to_message_id:
+        rows = {}
+        for field in ("external_message_id", "external_alt_message_id"):
+            matches = (conversation().eq("direction", "outbound")
+                       .eq(field, req.reply_to_message_id).limit(2).execute()).data or []
+            rows.update({row["id"]: row for row in matches})
+        if len(rows) != 1:
+            return None
+        message = next(iter(rows.values()))
+    else:
+        # Without a native reply, even an unconfirmed intervening message
+        # makes the intended question uncertain.
+        messages = conversation().order("created_at", desc=True).limit(2).execute().data or []
+        if not messages or (len(messages) == 2 and messages[0]["created_at"] == messages[1]["created_at"]):
+            return None
+        message = messages[0]
+        if message.get("direction") != "outbound" or message.get("status") != "sent":
+            return None
+
+    def unprefixed(body):
+        return (body or "").strip().removeprefix("[Procurement Agent]").strip()
+
+    if unprefixed(message["body"]) == unprefixed(intent["approved_message"]):
+        return {"id": message["id"], "body": message["body"]}
     return None
 
 
@@ -1915,8 +1931,9 @@ def parse_multi_item_quotes(req: MultiItemSupplierQuoteRequest, x_openclaw_key: 
                 links = [row for row in links if str(row["rfqs"]["id"]) in allowed]
                 clarification = {**clarification, "unresolved_items": pending_lines,
                                  "sent_question": _sent_clarification_question(req, draft, clarification)}
-    evidence = _invitation_evidence(req.client_id, req.supplier_id, req.source_message_id, req.reply_to_message_id)
-    bundle_id = evidence[0]["bundle_id"] if req.reply_to_message_id and len(evidence) == 1 else None
+    invitation_reply_id = None if clarification else req.reply_to_message_id
+    evidence = _invitation_evidence(req.client_id, req.supplier_id, req.source_message_id, invitation_reply_id)
+    bundle_id = evidence[0]["bundle_id"] if invitation_reply_id and len(evidence) == 1 else None
     if bundle_id:
         scoped_ids = {str(item["rfq_id"]) for item in evidence[0]["items"]}
         links = [row for row in links if str(row["rfqs"]["id"]) in scoped_ids]

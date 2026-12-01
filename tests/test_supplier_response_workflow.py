@@ -216,17 +216,19 @@ def test_replayed_answer_recovers_the_next_unsent_question():
         analyze.assert_not_called()
 
 
-@pytest.mark.parametrize("status, question, intervening, expected", [
-    ("sent", "Is AED 26 for the ceiling fan?", False, "CLARIFICATION_INCOMPLETE"),
-    ("sent", "Is AED 105 for the ceiling fan?", False, "CLARIFICATION_MAPPED"),
-    ("unknown", "Is AED 105 for the ceiling fan?", False, "CLARIFICATION_INCOMPLETE"),
-    ("sent", "Is AED 105 for the ceiling fan?", True, "CLARIFICATION_INCOMPLETE"),
-    ("sent", "Is AED 105 for the ceiling fan or the floodlight?", False, "CLARIFICATION_INCOMPLETE"),
+@pytest.mark.parametrize("status, question, intervening, reply_id, expected", [
+    ("unknown", "Is AED 105 for the ceiling fan?", True, "native-question", "CLARIFICATION_MAPPED"),
+    ("sent", "Is AED 105 for the ceiling fan?", False, "different-message", "CLARIFICATION_INCOMPLETE"),
+    ("sent", "Is AED 26 for the ceiling fan?", False, None, "CLARIFICATION_INCOMPLETE"),
+    ("sent", "Is AED 105 for the ceiling fan?", False, None, "CLARIFICATION_MAPPED"),
+    ("unknown", "Is AED 105 for the ceiling fan?", False, None, "CLARIFICATION_INCOMPLETE"),
+    ("sent", "Is AED 105 for the ceiling fan?", True, None, "CLARIFICATION_INCOMPLETE"),
+    ("sent", "Is AED 105 for the ceiling fan or the floodlight?", False, None, "CLARIFICATION_INCOMPLETE"),
 ])
-def test_yes_requires_the_actual_sent_question(status, question, intervening, expected):
+def test_yes_requires_the_actual_sent_question(status, question, intervening, reply_id, expected):
     request = bridge.MultiItemSupplierQuoteRequest(
         client_id="c", supplier_id="s", source_message_id="original",
-        clarification_source_message_id="answer", message="105 for two",
+        clarification_source_message_id="answer", message="105 for two", reply_to_message_id=reply_id,
     )
     links = [{"rfqs": {"id": key, "client_id": "c", "product_name": name}}
              for key, name in [("fan", "48-inch ceiling fan"), ("light", "60W floodlight")]]
@@ -235,7 +237,7 @@ def test_yes_requires_the_actual_sent_question(status, question, intervening, ex
         "question_claimed_at": "2", "candidate_rfq_ids": ["fan", "light"],
         "extracted_facts": {"unresolved_items": [{"price": 105, "quantity": 2}, {"price": 26}]},
     }
-    messages = [{"id": "out", "direction": "outbound", "body": question, "status": status, "created_at": "2"}]
+    messages = [{"id": "out", "direction": "outbound", "body": question, "status": status, "created_at": "2", "external_message_id": "native-question"}]
     if intervening:
         messages.insert(0, {"id": "later", "direction": "outbound", "body": "Can you deliver tomorrow?",
                             "status": "sent", "created_at": "3"})
@@ -247,7 +249,12 @@ def test_yes_requires_the_actual_sent_question(status, question, intervening, ex
 
     class Query:
         def __init__(self, data):
-            self.data = data
+            self.data = list(data)
+
+        def eq(self, field, value):
+            self.data = [row for row in self.data if row.get(field) == value or
+                         (field not in row and field not in {"external_message_id", "external_alt_message_id"})]
+            return self
 
         def __getattr__(self, name):
             return lambda *args, **kwargs: self
