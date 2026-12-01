@@ -160,7 +160,7 @@ def test_one_clarification_records_the_answered_product_and_keeps_the_other_open
     extracted = [{**fan, "confidence": 1, "candidate_rfq_id": "fans"}]
     if include_unanswered:
         extracted.append({**light, "confidence": 0})
-    links = [{"rfqs": {"id": product, "client_id": "buyer"}} for product in ("fans", "lights")]
+    links = [{"rfqs": {"id": product, "product_name": product, "client_id": "buyer"}} for product in ("fans", "lights")]
     with (
         patch.object(bridge, "_require_openclaw_key"),
         patch.object(bridge, "_get_supplier_for_client"),
@@ -214,3 +214,57 @@ def test_replayed_answer_recovers_the_next_unsent_question():
         draft["question_claimed_at"] = "2026-11-16T12:15:00Z"
         assert bridge.process_multi_item_message(req, "test")["status"] == "ALREADY_HANDLED"
         analyze.assert_not_called()
+
+
+@pytest.mark.parametrize("status, question, intervening, expected", [
+    ("sent", "Is AED 105 for the ceiling fan?", False, "CLARIFICATION_MAPPED"),
+    ("unknown", "Is AED 105 for the ceiling fan?", False, "CLARIFICATION_INCOMPLETE"),
+    ("sent", "Is AED 105 for the ceiling fan?", True, "CLARIFICATION_INCOMPLETE"),
+    ("sent", "Is AED 105 for the ceiling fan or the floodlight?", False, "CLARIFICATION_INCOMPLETE"),
+])
+def test_yes_requires_the_actual_sent_question(status, question, intervening, expected):
+    request = bridge.MultiItemSupplierQuoteRequest(
+        client_id="c", supplier_id="s", source_message_id="original",
+        clarification_source_message_id="answer", message="105 for two",
+    )
+    links = [{"rfqs": {"id": key, "client_id": "c", "product_name": name}}
+             for key, name in [("fan", "48-inch ceiling fan"), ("light", "60W floodlight")]]
+    draft = {
+        "id": "draft", "status": "awaiting_rfq_resolution", "clarification_approval_id": "approval",
+        "question_claimed_at": "2", "candidate_rfq_ids": ["fan", "light"],
+        "extracted_facts": {"unresolved_items": [{"price": 105, "quantity": 2}]},
+    }
+    messages = [{"id": "out", "direction": "outbound", "body": question, "status": status, "created_at": "2"}]
+    if intervening:
+        messages.insert(0, {"id": "later", "direction": "outbound", "body": "Can you deliver tomorrow?",
+                            "status": "sent", "created_at": "3"})
+    tables = {
+        "pending_commercial_drafts": [draft],
+        "commercial_action_intents": [{"approved_message": question, "created_at": "1"}],
+        "message_log": messages,
+    }
+
+    class Query:
+        def __init__(self, data):
+            self.data = data
+
+        def __getattr__(self, name):
+            return lambda *args, **kwargs: self
+
+    proposed = {"candidate_rfq_id": "fan", "price": 105, "quantity": 2, "confidence": 1,
+                "clarification_question_id": "out"}
+    with (
+        patch.object(bridge, "_require_openclaw_key"),
+        patch.object(bridge, "_get_supplier_for_client"),
+        patch.object(bridge.db, "get_open_rfqs_for_supplier", return_value=links),
+        patch.object(bridge, "_saved_clarification_evidence", return_value={"message": "Yes", "created_at": "4"}),
+        patch.object(bridge, "_invitation_evidence", return_value=[]),
+        patch.object(bridge, "_quote_conversation_history", return_value=[]),
+        patch.object(bridge.db, "supabase") as database,
+        patch.object(bridge, "_request_openclaw_analysis", return_value={"items": [proposed]}) as analyze,
+    ):
+        database.table.side_effect = lambda name: Query(tables[name])
+        result = bridge.parse_multi_item_quotes(request, "key")
+    assert result["status"] == expected
+    if expected == "CLARIFICATION_MAPPED":
+        assert analyze.call_args.args[1]["clarification_evidence"]["sent_question"]["body"] == question

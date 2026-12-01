@@ -252,6 +252,7 @@ def _fallback_parse_commercial_message(message_text: str, candidate_rfqs: Option
     return res
 
 class MultiRFQQuoteItem(BaseModel):
+    clarification_question_id: Optional[str] = None
     candidate_rfq_id: Optional[str] = None
     product_reference: Optional[str] = None
     quantity: Optional[int] = None
@@ -1755,7 +1756,7 @@ def _saved_clarification_evidence(req):
         raise HTTPException(status_code=422, detail="Both messages must belong to this supplier; clarification must follow the original")
     if req.message.replace("\r\n", "\n").strip() != original["body"].replace("\r\n", "\n").strip():
         raise HTTPException(status_code=422, detail="Reprocess the unchanged saved original message")
-    return {"source_message_id": answer["id"], "message": answer["body"]}
+    return {"source_message_id": answer["id"], "message": answer["body"], "created_at": answer["created_at"]}
 
 
 def _quote_conversation_history(req: MultiItemSupplierQuoteRequest) -> list[dict]:
@@ -1788,6 +1789,56 @@ def _quote_conversation_history(req: MultiItemSupplierQuoteRequest) -> list[dict
         remaining_chars -= len(body)
         recent.append({key: message.get(key) for key in ("id", "direction", "body")})
     return list(reversed(recent))
+
+
+def _sent_clarification_question(req, draft, answer):
+    approval = draft.get("clarification_approval_id")
+    claimed = draft.get("question_claimed_at")
+    if not approval or not claimed or not answer.get("created_at") or claimed > answer["created_at"]:
+        return None
+    intents = (db.supabase.table("commercial_action_intents").select("approved_message,created_at")
+               .eq("id", approval).eq("client_id", req.client_id).eq("supplier_id", req.supplier_id)
+               .eq("action_type", "clarify_rfq").eq("outcome", "APPROVE").limit(1).execute()).data
+    if not intents:
+        return None
+    intent = intents[0]
+    # A bare acknowledgement can only refer to the latest turn. Even a later
+    # unconfirmed outbound message makes the supplier's intended question uncertain.
+    messages = (db.supabase.table("message_log").select("id,body,status,direction,created_at")
+                .eq("client_id", req.client_id).eq("supplier_id", req.supplier_id)
+                .gte("created_at", intent["created_at"]).lt("created_at", answer["created_at"])
+                .order("created_at", desc=True).limit(2).execute()).data or []
+    if not messages or (len(messages) == 2 and messages[0]["created_at"] == messages[1]["created_at"]):
+        return None
+    last = messages[0]
+    body = (last.get("body") or "").strip()
+    if (last.get("direction") == "outbound" and last.get("status") == "sent"
+            and body.removeprefix("[Procurement Agent]").strip() == intent["approved_message"].strip().removeprefix("[Procurement Agent]").strip()):
+        return {"id": last["id"], "body": last["body"]}
+    return None
+
+
+def _clarification_products(wording, links, invitations):
+    """Identify distinctive names/specs or unambiguous numbers in the saved invitation."""
+    def words(value):
+        return {word for word in re.findall(r"[^\W_]+", value.casefold()) if any(c.isalpha() for c in word)}
+
+    evidence = words(wording)
+    names = {}
+    for row in links:
+        rfq = row["rfqs"]
+        names[str(rfq["id"])] = words(f"{rfq.get('product_name') or ''} {rfq.get('specs') or ''}")
+    matches = set()
+    for rfq_id, tokens in names.items():
+        others = set().union(*(terms for other, terms in names.items() if other != rfq_id))
+        if evidence & (tokens - others):
+            matches.add(rfq_id)
+    for number in re.findall(r"\b(?:item|line)\s*(?:no\.?\s*)?[#:]?\s*(\d+)\b", wording, re.I):
+        positions = [{str(item["rfq_id"]) for item in invite["items"] if item["item_position"] == int(number)}
+                     for invite in invitations]
+        if positions and len(positions[0]) == 1 and all(ids == positions[0] for ids in positions):
+            matches.update(positions[0])
+    return matches
 
 
 def _match_clarified_lines(items, pending):
@@ -1823,7 +1874,7 @@ def parse_multi_item_quotes(req: MultiItemSupplierQuoteRequest, x_openclaw_key: 
     if req.source_message_id:
         rows = (
             db.supabase.table("pending_commercial_drafts")
-            .select("id,status,candidate_rfq_ids,extracted_facts,answer_source_message_id,question_claimed_at")
+            .select("id,status,candidate_rfq_ids,extracted_facts,answer_source_message_id,question_claimed_at,clarification_approval_id")
             .eq("client_id", req.client_id).eq("supplier_id", req.supplier_id)
             .eq("source_message_id", req.source_message_id).limit(1).execute()
         ).data or []
@@ -1842,7 +1893,8 @@ def parse_multi_item_quotes(req: MultiItemSupplierQuoteRequest, x_openclaw_key: 
             if pending_lines:
                 allowed = {str(rfq_id) for rfq_id in draft["candidate_rfq_ids"]}
                 links = [row for row in links if str(row["rfqs"]["id"]) in allowed]
-                clarification = {**clarification, "unresolved_items": pending_lines}
+                clarification = {**clarification, "unresolved_items": pending_lines,
+                                 "sent_question": _sent_clarification_question(req, draft, clarification)}
     evidence = _invitation_evidence(req.client_id, req.supplier_id, req.source_message_id, req.reply_to_message_id)
     bundle_id = evidence[0]["bundle_id"] if req.reply_to_message_id and len(evidence) == 1 else None
     if bundle_id:
@@ -1857,7 +1909,19 @@ def parse_multi_item_quotes(req: MultiItemSupplierQuoteRequest, x_openclaw_key: 
     if not items:
         return {"status": "NO_ITEMS", "items": [], "bundle_id": bundle_id}
     if pending_lines:
-        items = _match_clarified_lines(items, pending_lines)
+        direct = _clarification_products(clarification["message"], links, evidence)
+        question = clarification.get("sent_question")
+        questioned = _clarification_products(question["body"], links, evidence) if question else set()
+        supported = []
+        for item in _match_clarified_lines(items, pending_lines):
+            candidate = item.get("candidate_rfq_id")
+            question_id = item.get("clarification_question_id")
+            if question_id:
+                if question and question_id == question["id"] and questioned == {candidate}:
+                    supported.append(item)
+            elif candidate in direct:
+                supported.append(item)
+        items = supported
     allowed_ids = [str(x["rfqs"]["id"]) for x in links]
     safe_items = []
     unresolved_items = []
