@@ -217,6 +217,7 @@ def test_replayed_answer_recovers_the_next_unsent_question():
 
 
 @pytest.mark.parametrize("status, question, intervening, expected", [
+    ("sent", "Is AED 26 for the ceiling fan?", False, "CLARIFICATION_INCOMPLETE"),
     ("sent", "Is AED 105 for the ceiling fan?", False, "CLARIFICATION_MAPPED"),
     ("unknown", "Is AED 105 for the ceiling fan?", False, "CLARIFICATION_INCOMPLETE"),
     ("sent", "Is AED 105 for the ceiling fan?", True, "CLARIFICATION_INCOMPLETE"),
@@ -232,7 +233,7 @@ def test_yes_requires_the_actual_sent_question(status, question, intervening, ex
     draft = {
         "id": "draft", "status": "awaiting_rfq_resolution", "clarification_approval_id": "approval",
         "question_claimed_at": "2", "candidate_rfq_ids": ["fan", "light"],
-        "extracted_facts": {"unresolved_items": [{"price": 105, "quantity": 2}]},
+        "extracted_facts": {"unresolved_items": [{"price": 105, "quantity": 2}, {"price": 26}]},
     }
     messages = [{"id": "out", "direction": "outbound", "body": question, "status": status, "created_at": "2"}]
     if intervening:

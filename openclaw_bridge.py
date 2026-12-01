@@ -1841,6 +1841,26 @@ def _clarification_products(wording, links, invitations):
     return matches
 
 
+def _question_line(question, pending):
+    """A yes to one line cannot settle another line about the same product."""
+    amount = r"(\d+(?:,\d{3})*(?:\.\d+)?)"
+    currency = r"(?:AED|dirhams?)"
+    prices = re.findall(r"\b" + currency + r"\s*" + amount + r"(?!\d|[.,]\d)", question, re.I)
+    prices += re.findall(r"(?<![\d.,])" + amount + r"\s*(?:" + currency + r"\b|/-)", question, re.I)
+    eligible = set(range(len(pending)))
+    if prices:
+        values = {float(price.replace(",", "")) for price in prices}
+        eligible &= {i for i, line in enumerate(pending) if line.get("price") in values}
+    named = set()
+    for i, line in enumerate(pending):
+        ref = (line.get("product_reference") or "").strip()
+        if ref and re.search(r"(?<!\w)" + re.escape(ref) + r"(?!\w)", question, re.I):
+            named.add(i)
+    if named:
+        eligible &= named
+    return next(iter(eligible)) if len(eligible) == 1 else None
+
+
 def _match_clarified_lines(items, pending):
     """Keep the original terms. A parser can return one answer or repeat the whole draft."""
     def terms(line):
@@ -1912,12 +1932,14 @@ def parse_multi_item_quotes(req: MultiItemSupplierQuoteRequest, x_openclaw_key: 
         direct = _clarification_products(clarification["message"], links, evidence)
         question = clarification.get("sent_question")
         questioned = _clarification_products(question["body"], links, evidence) if question else set()
+        question_line = _question_line(question["body"], pending_lines) if question else None
         supported = []
         for item in _match_clarified_lines(items, pending_lines):
             candidate = item.get("candidate_rfq_id")
             question_id = item.get("clarification_question_id")
             if question_id:
-                if question and question_id == question["id"] and questioned == {candidate}:
+                if (question and question_id == question["id"] and questioned == {candidate}
+                        and item["pending_index"] == question_line):
                     supported.append(item)
             elif candidate in direct:
                 supported.append(item)
