@@ -88,6 +88,9 @@ def test_quote_analysis_sees_supplier_history_for_any_reply(reply):
         patch.object(bridge, "_invitation_evidence", return_value=[]),
         patch.object(bridge.db, "supabase") as database,
         patch.object(bridge.db, "get_supplier_conversation_history", return_value=history) as load_history,
+        patch.object(bridge, "_prior_quote_evidence", return_value=[{
+            "source_message_id": "older-offer", "source_message": "AED 105 if you collect both fans.",
+        }]),
         patch.object(bridge, "_request_openclaw_analysis", return_value={"items": []}) as analyze,
     ):
         source = database.table.return_value.select.return_value
@@ -102,6 +105,7 @@ def test_quote_analysis_sees_supplier_history_for_any_reply(reply):
     assert load_history.call_args.kwargs["before"] == "2026-11-16T12:00:00Z"
     payload = analyze.call_args.args[1]
     assert payload["message"] == reply
+    assert payload["earlier_offers"][0]["source_message"] == "AED 105 if you collect both fans."
     assert [message["id"] for message in payload["conversation_history"]] == ["inbound", "sent"]
     assert payload["conversation_history"][1]["body"] == "Can you supply all ten?"
 
@@ -123,7 +127,7 @@ def test_clarification_records_only_the_remaining_open_item(clarified_price, exp
         patch.object(bridge.db, "get_open_rfqs_for_supplier", return_value=links),
         patch.object(bridge, "_saved_clarification_evidence", return_value={"message": "I meant the 48-inch fan"}),
         patch.object(bridge, "_invitation_evidence", return_value=[]),
-        patch.object(bridge, "_quote_conversation_history", return_value=[]),
+        patch.object(bridge, "_quote_conversation_history", return_value=([], [])),
         patch.object(bridge.db, "supabase") as database,
         patch.object(bridge, "_request_openclaw_analysis", return_value={"items": [{
             "candidate_rfq_id": "fan", "price": clarified_price, "quantity": 2, "confidence": 1,
@@ -168,7 +172,7 @@ def test_one_clarification_records_the_answered_product_and_keeps_the_other_open
         patch.object(bridge.db, "is_client_automation_paused", return_value=False),
         patch.object(bridge, "_saved_clarification_evidence", return_value={"message": "First was the fans"}),
         patch.object(bridge, "_invitation_evidence", return_value=[]),
-        patch.object(bridge, "_quote_conversation_history", return_value=[]),
+        patch.object(bridge, "_quote_conversation_history", return_value=([], [])),
         patch.object(bridge, "_request_openclaw_analysis", return_value={"items": extracted}),
         patch.object(bridge.db, "supabase") as database,
         patch.object(reviews, "ensure_quantity_reviews"),
@@ -267,7 +271,7 @@ def test_yes_requires_the_actual_sent_question(status, question, intervening, re
         patch.object(bridge.db, "get_open_rfqs_for_supplier", return_value=links),
         patch.object(bridge, "_saved_clarification_evidence", return_value={"message": "Yes", "created_at": "4"}),
         patch.object(bridge, "_invitation_evidence", return_value=[]),
-        patch.object(bridge, "_quote_conversation_history", return_value=[]),
+        patch.object(bridge, "_quote_conversation_history", return_value=([], [])),
         patch.object(bridge.db, "supabase") as database,
         patch.object(bridge, "_request_openclaw_analysis", return_value={"items": [proposed]}) as analyze,
     ):
@@ -276,3 +280,23 @@ def test_yes_requires_the_actual_sent_question(status, question, intervening, re
     assert result["status"] == expected
     if expected == "CLARIFICATION_MAPPED":
         assert analyze.call_args.args[1]["clarification_evidence"]["sent_question"]["body"] == question
+
+
+def test_late_answer_goes_to_buyer_without_recording_a_quote():
+    request = bridge.MultiItemSupplierQuoteRequest(
+        client_id="buyer", supplier_id="supplier", message="105 for two",
+        source_message_id="original", clarification_source_message_id="answer",
+    )
+    with (
+        patch.object(bridge, "parse_multi_item_quotes", return_value={
+            "status": "LATE_CLARIFICATION", "draft_id": "draft",
+        }),
+        patch.object(bridge.db, "supabase") as database,
+    ):
+        database.rpc.return_value.execute.return_value.data = "review"
+        result = bridge.process_multi_item_message(request, "test")
+    assert result == {"status": "BUYER_REVIEW", "flag_id": "review"}
+    database.rpc.assert_called_once_with("queue_late_supplier_clarification", {
+        "p_client_id": "buyer", "p_supplier_id": "supplier",
+        "p_draft_id": "draft", "p_answer_id": "answer",
+    })

@@ -299,6 +299,7 @@ def parse_multi_rfq_quotes(
     clarification_evidence: Optional[dict] = None,
     *,
     conversation_history: Optional[list] = None,
+    earlier_offers: Optional[list] = None,
 ) -> Dict[str, Any]:
     candidates = []
     for entry in candidate_rfqs or []:
@@ -314,6 +315,7 @@ def parse_multi_rfq_quotes(
         parsed = MultiRFQQuoteParseResult.model_validate(_request_openclaw_analysis("multi_rfq_quote_parser", {
             "message": message_text, "candidate_rfqs": candidates, "invitation_evidence": invitation_evidence or [], "clarification_evidence": clarification_evidence,
             "conversation_history": conversation_history or [],
+            "earlier_offers": earlier_offers or [],
         }, MultiRFQQuoteParseResult.model_json_schema()))
         allowed_ids = {c["rfq_id"] for c in candidates}
         clean = []
@@ -1759,10 +1761,10 @@ def _saved_clarification_evidence(req):
     return {"source_message_id": answer["id"], "message": answer["body"], "created_at": answer["created_at"]}
 
 
-def _quote_conversation_history(req: MultiItemSupplierQuoteRequest) -> list[dict]:
+def _quote_conversation_history(req: MultiItemSupplierQuoteRequest, rfq_ids: list[str]) -> tuple[list[dict], list[dict]]:
     message_id = req.clarification_source_message_id or req.source_message_id
     if not message_id:
-        return []
+        return [], []
     source = (
         db.supabase.table("message_log").select("created_at")
         .eq("id", message_id).eq("client_id", req.client_id)
@@ -1770,7 +1772,7 @@ def _quote_conversation_history(req: MultiItemSupplierQuoteRequest) -> list[dict
         .limit(1).execute()
     ).data
     if not source:
-        return []
+        return [], []
     history = db.get_supplier_conversation_history(
         req.client_id, req.supplier_id, before=source[0]["created_at"],
     )
@@ -1788,7 +1790,39 @@ def _quote_conversation_history(req: MultiItemSupplierQuoteRequest) -> list[dict
             break
         remaining_chars -= len(body)
         recent.append({key: message.get(key) for key in ("id", "direction", "body")})
-    return list(reversed(recent))
+    cutoff = source[0]["created_at"]
+    earlier = _prior_quote_evidence(req, rfq_ids, cutoff, recent)
+    return list(reversed(recent)), earlier
+
+
+def _prior_quote_evidence(req, rfq_ids, cutoff, recent):
+    """Summarize saved terms and recover source wording outside the recent chat."""
+    if not rfq_ids:
+        return []
+    quotes = (
+        db.supabase.table("quotes")
+        .select("id,rfq_id,source_message_id,price,quantity,delivery_time,is_available,variant_label")
+        .eq("supplier_id", req.supplier_id).in_("rfq_id", rfq_ids)
+        .lt("created_at", cutoff).order("created_at", desc=True).limit(30).execute()
+    ).data or []
+    recent_ids = {row["id"] for row in recent}
+    source_ids = sorted({row["source_message_id"] for row in quotes
+                         if row.get("source_message_id") and row["source_message_id"] not in recent_ids})
+    originals = []
+    if source_ids:
+        originals = (
+            db.supabase.table("message_log").select("id,body")
+            .eq("client_id", req.client_id).eq("supplier_id", req.supplier_id).eq("direction", "inbound")
+            .lt("created_at", cutoff).in_("id", source_ids).execute()
+        ).data or []
+    bodies = {row["id"]: row["body"] for row in originals if row.get("body")}
+    budget = 6000
+    for quote in quotes:
+        body = bodies.pop(quote.get("source_message_id"), None)
+        if body and len(body) <= budget:
+            quote["source_message"] = body
+            budget -= len(body)
+    return quotes
 
 
 def _sent_clarification_question(req, draft, answer):
@@ -1918,6 +1952,8 @@ def parse_multi_item_quotes(req: MultiItemSupplierQuoteRequest, x_openclaw_key: 
             draft = rows[0]
             facts = draft.get("extracted_facts") or {}
             pending_lines = facts.get("unresolved_items") or []
+            if clarification and draft["status"] == "abandoned" and facts.get("closure_reason") == "No clarification received":
+                return {"status": "LATE_CLARIFICATION", "draft_id": draft["id"]}
             replay = not clarification or req.clarification_source_message_id in facts.get("clarification_answers", [])
             if draft["status"] != "awaiting_rfq_resolution" or (replay and draft.get("question_claimed_at")):
                 return {"status": "ALREADY_HANDLED", "recorded_items": facts.get("recorded_items", [])}
@@ -1939,11 +1975,12 @@ def parse_multi_item_quotes(req: MultiItemSupplierQuoteRequest, x_openclaw_key: 
         links = [row for row in links if str(row["rfqs"]["id"]) in scoped_ids]
     if not links or (len(links) < 2 and not pending_lines):
         return {"status": "SINGLE_RFQ", "items": [], "bundle_id": bundle_id}
+    recent, earlier_offers = _quote_conversation_history(req, [str(link["rfqs"]["id"]) for link in links])
     items = parse_multi_rfq_quotes(
         req.message, links, evidence, clarification,
-        conversation_history=_quote_conversation_history(req),
+        conversation_history=recent, earlier_offers=earlier_offers,
     ).get("items") or []
-    if not items:
+    if not items and not pending_lines:
         return {"status": "NO_ITEMS", "items": [], "bundle_id": bundle_id}
     if pending_lines:
         direct = _clarification_products(clarification["message"], links, evidence)
@@ -2042,6 +2079,12 @@ def process_multi_item_message(
 ):
     """Save verified quote lines and keep unresolved lines open for clarification."""
     parsed = parse_multi_item_quotes(req, x_openclaw_key)
+    if parsed.get("status") == "LATE_CLARIFICATION":
+        flag_id = db.supabase.rpc("queue_late_supplier_clarification", {
+            "p_client_id": req.client_id, "p_supplier_id": req.supplier_id,
+            "p_draft_id": parsed["draft_id"], "p_answer_id": req.clarification_source_message_id,
+        }).execute().data
+        return {"status": "BUYER_REVIEW" if flag_id else "ALREADY_HANDLED", "flag_id": flag_id}
     if parsed.get("status") == "ALREADY_HANDLED":
         for rfq_id in {row["rfq_id"] for row in parsed.get("recorded_items", [])}:
             buyer_quote_reviews.ensure_quantity_reviews(req.client_id, rfq_id, req.supplier_id)
