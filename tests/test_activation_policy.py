@@ -17,19 +17,22 @@ class ActivationPolicyTests(unittest.TestCase):
         app.include_router(bridge.router)
         cls.client = TestClient(app)
 
-    def check(self, msg, *, has_rfq=False, paused=False):
+    def check(self, msg, *, has_rfq=False, paused=False, late_draft=None):
         links = [{"rfqs": {"id": "rfq-1", "product_name": "Noora Brush"}, "status": "sent"}] if has_rfq else []
         class Result:
             data = []
-        with patch.object(bridge, "_get_supplier_for_client", return_value={"id":"s", "name":"Fatema"}), \
+        with patch.object(bridge, "_late_whatsapp_reply", return_value=late_draft), \
+             patch.object(bridge, "_get_supplier_for_client", return_value={"id":"s", "name":"Fatema"}), \
              patch.object(bridge.db, "get_open_rfqs_for_supplier", return_value=links), \
              patch.object(bridge.db, "get_active_negotiation_session_for_supplier", return_value=None), \
              patch.object(bridge.db, "get_pending_clarification_for_supplier", return_value=None), \
              patch.object(bridge.db, "is_client_automation_paused", return_value=paused), \
              patch.object(bridge.db.supabase, "table") as table:
             table.return_value.select.return_value.eq.return_value.eq.return_value.eq.return_value.order.return_value.limit.return_value.execute.return_value = Result()
+            table.return_value.select.return_value.eq.return_value.eq.return_value.eq.return_value.limit.return_value.execute.return_value = Result()
             response = self.client.post("/openclaw/activation-gate", headers={"X-OpenClaw-Key": "phase2-test-tool-key"}, json={
-                "client_id":"11111111-1111-4111-8111-111111111111", "supplier_id":"22222222-2222-4222-8222-222222222222", "message": msg
+                "client_id":"11111111-1111-4111-8111-111111111111", "supplier_id":"22222222-2222-4222-8222-222222222222", "message": msg,
+                "reply_to_message_id": "expired-question" if late_draft else None,
             })
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()
@@ -63,6 +66,12 @@ class ActivationPolicyTests(unittest.TestCase):
             self.assertEqual(result["engagement_decision"], "ENGAGE")
             # Interpretation is enabled; this endpoint never grants acceptance.
             self.assertNotIn("approval_id", result)
+
+    def test_reply_to_expired_question_reaches_buyer_review_workflow(self):
+        draft = {"id": "draft", "source_message_id": "original", "raw_message": "105 for two"}
+        result = self.check("Yes", late_draft=draft)
+        self.assertEqual(result["engagement_reason"], "quoted_reply_to_expired_clarification")
+        self.assertEqual(result["late_clarification_context"], draft)
 
     def test_empty_message_is_not_activated_by_open_rfqs(self):
         self.assertFalse(self.check("  ", has_rfq=True)["allow_autonomous_reply"])

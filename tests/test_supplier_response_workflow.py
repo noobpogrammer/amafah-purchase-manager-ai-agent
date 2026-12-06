@@ -300,3 +300,86 @@ def test_late_answer_goes_to_buyer_without_recording_a_quote():
         "p_client_id": "buyer", "p_supplier_id": "supplier",
         "p_draft_id": "draft", "p_answer_id": "answer",
     })
+
+
+def test_one_reply_can_clarify_fans_and_revise_floodlights():
+    fan = {"price": 105, "quantity": 2}
+    links = [{"rfqs": {"id": rfq, "product_name": name, "client_id": "buyer"}}
+             for rfq, name in [("fans", "ceiling fans"), ("lights", "floodlights")]]
+    req = bridge.MultiItemSupplierQuoteRequest(
+        client_id="buyer", supplier_id="supplier", source_message_id="original",
+        clarification_source_message_id="answer", message="105 for two, floodlights 26",
+    )
+    prior = {"id": "quote-26", "rfq_id": "lights", "price": 26, "variant_label": None}
+    worded = "I meant the ceiling fans for the two. Floodlights can now go for AED 25.50."
+    revised = {"candidate_rfq_id": "lights", "prior_quote_id": "quote-26", "confidence": 1,
+               "price": 25.5, "revision_excerpt": "Floodlights can now go for AED 25.50"}
+    mapped = {"candidate_rfq_id": "fans", "confidence": 1, **fan}
+    with (
+        patch.object(bridge, "_require_openclaw_key"),
+        patch.object(bridge, "_get_supplier_for_client"),
+        patch.object(bridge.db, "get_open_rfqs_for_supplier", return_value=links),
+        patch.object(bridge, "_saved_clarification_evidence", return_value={"message": worded}),
+        patch.object(bridge, "_invitation_evidence", return_value=[]),
+        patch.object(bridge, "_quote_conversation_history", return_value=([], [prior])),
+        patch.object(bridge.db, "supabase") as database,
+        patch.object(bridge, "_request_openclaw_analysis", return_value={"items": [mapped, revised]}),
+        patch.object(bridge, "_record_supplier_quote_lines", return_value={
+            "status": "recorded", "revisions": [{"rfq_id": "lights", "quote_id": "quote-2550"}],
+        }) as record,
+    ):
+        lookup = database.table.return_value.select.return_value
+        for _ in range(3):
+            lookup = lookup.eq.return_value
+        lookup.limit.return_value.execute.return_value.data = [{
+            "id": "draft", "status": "awaiting_rfq_resolution", "candidate_rfq_ids": ["fans", "lights"],
+            "extracted_facts": {"unresolved_items": [fan]},
+        }]
+        result = bridge.process_multi_item_message(req, "test")
+    assert result["status"] == "MULTI_RFQ_RECORDED"
+    assert result["recording"]["revisions"][0]["quote_id"] == "quote-2550"
+    assert record.call_args.args[0].items[0]["candidate_rfq_id"] == "fans"
+    assert record.call_args.kwargs["revisions"][0]["price"] == 25.5
+
+
+@pytest.mark.parametrize("numbers_clear", [True, False])
+def test_hatims_numbered_reply_saves_every_verified_line(numbers_clear):
+    raw = "Item 1 not available\nItem 2: AED 26, delivery after four days\nItem 3: AED 105, 2 pieces available"
+    request = bridge.MultiItemSupplierQuoteRequest(
+        client_id="buyer", supplier_id="supplier", source_message_id="answer", message=raw,
+    )
+    links = [{"rfqs": {"id": product, "client_id": "buyer"}}
+             for product in ("panel", "floodlight", "fan")]
+    extracted = [
+        {"candidate_rfq_id": "panel", "is_available": False, "confidence": 1},
+        {"candidate_rfq_id": "floodlight", "price": 26, "delivery_time": "after four days", "confidence": 1},
+        {"candidate_rfq_id": "fan" if numbers_clear else None,
+         "product_reference": "Item 3", "price": 105, "quantity": 2, "confidence": 1},
+    ]
+    with (
+        patch.object(bridge, "_require_openclaw_key"),
+        patch.object(bridge, "_get_supplier_for_client"),
+        patch.object(bridge.db, "get_open_rfqs_for_supplier", return_value=links),
+        patch.object(bridge, "_invitation_evidence", return_value=[]),
+        patch.object(bridge, "_quote_conversation_history", return_value=([], [])),
+        patch.object(bridge.db, "supabase") as database,
+        patch.object(bridge, "_request_openclaw_analysis", return_value={"items": extracted}),
+        patch.object(bridge, "record_multi_item_quotes", return_value={"status": "recorded"}) as batch,
+        patch.object(bridge, "_save_partial_supplier_reply", return_value={"draft": {"id": "draft"}}) as save,
+    ):
+        lookup = database.table.return_value.select.return_value
+        for _ in range(3):
+            lookup = lookup.eq.return_value
+        lookup.limit.return_value.execute.return_value.data = []
+        result = bridge.process_multi_item_message(request, "test")
+    if numbers_clear:
+        assert result["status"] == "MULTI_RFQ_RECORDED"
+        saved = batch.call_args.args[0].items
+        assert saved[2]["price"] == 105 and saved[2]["quantity"] == 2 and saved[2]["delivery_time"] is None
+    else:
+        assert result["status"] == "CLARIFICATION_REQUIRED"
+        facts = save.call_args.args[0].extracted_facts
+        saved = facts["resolved_items"]
+        assert [line["product_reference"] for line in facts["unresolved_items"]] == ["Item 3"]
+    assert saved[0]["is_available"] is False and saved[0]["price"] is None
+    assert saved[1]["price"] == 26 and saved[1]["delivery_time"] == "after four days"
