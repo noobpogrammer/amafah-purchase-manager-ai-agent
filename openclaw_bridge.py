@@ -251,6 +251,9 @@ def _fallback_parse_commercial_message(message_text: str, candidate_rfqs: Option
     return res
 
 class MultiRFQQuoteItem(BaseModel):
+    prior_quote_id: Optional[str] = None
+    revision_excerpt: Optional[str] = None
+    clarification_question_id: Optional[str] = None
     candidate_rfq_id: Optional[str] = None
     product_reference: Optional[str] = None
     quantity: Optional[int] = None
@@ -290,7 +293,15 @@ def parse_commercial_message(message_text: str, candidate_rfqs: Optional[list] =
         logger.warning("OpenClaw commercial parsing unavailable; using deterministic extraction")
         return _fallback_parse_commercial_message(message_text, candidate_rfqs).model_dump()
 
-def parse_multi_rfq_quotes(message_text: str, candidate_rfqs: Optional[list] = None, invitation_evidence: Optional[list] = None, clarification_evidence: Optional[dict] = None) -> Dict[str, Any]:
+def parse_multi_rfq_quotes(
+    message_text: str,
+    candidate_rfqs: Optional[list] = None,
+    invitation_evidence: Optional[list] = None,
+    clarification_evidence: Optional[dict] = None,
+    *,
+    conversation_history: Optional[list] = None,
+    earlier_offers: Optional[list] = None,
+) -> Dict[str, Any]:
     candidates = []
     for entry in candidate_rfqs or []:
         rfq = entry.get("rfqs", entry) if isinstance(entry, dict) else None
@@ -299,11 +310,13 @@ def parse_multi_rfq_quotes(message_text: str, candidate_rfqs: Optional[list] = N
         candidates.append({"rfq_id": str(rfq["id"]), "product_name": rfq.get("product_name"),
             "specs": rfq.get("specs"), "quantity": rfq.get("quantity"),
             "item_number": rfq.get("item_number"), "reference": rfq.get("reference") or str(rfq["id"])[:8]})
-    if not message_text or not message_text.strip() or len(candidates) < 2:
+    if not message_text or not message_text.strip() or not candidates or (len(candidates) < 2 and not clarification_evidence):
         return {"items": []}
     try:
         parsed = MultiRFQQuoteParseResult.model_validate(_request_openclaw_analysis("multi_rfq_quote_parser", {
             "message": message_text, "candidate_rfqs": candidates, "invitation_evidence": invitation_evidence or [], "clarification_evidence": clarification_evidence,
+            "conversation_history": conversation_history or [],
+            "earlier_offers": earlier_offers or [],
         }, MultiRFQQuoteParseResult.model_json_schema()))
         allowed_ids = {c["rfq_id"] for c in candidates}
         clean = []
@@ -588,6 +601,7 @@ class MessageDeliveryRequest(BaseModel):
 
 class ActivationGateRequest(BaseModel):
     client_id: str
+    reply_to_message_id: Optional[str] = None
     supplier_id: Optional[str] = None
     phone_number: Optional[str] = None
     message: str = ""
@@ -659,6 +673,33 @@ class ResolveCommercialDraftRequest(BaseModel):
     rfq_id: Optional[str] = None
     matched_quote_id: Optional[str] = None
     no_linked_rfq: bool = False
+
+
+def _late_whatsapp_reply(client_id, supplier_id, reply_id):
+    """Use the provider's quoted-message ID to recover an expired question."""
+    replies = {}
+    for field in ("external_message_id", "external_alt_message_id"):
+        matches = (db.supabase.table("message_log").select("id,body,created_at")
+                   .eq("client_id", client_id).eq("supplier_id", supplier_id)
+                   .eq("direction", "outbound").eq(field, reply_id).limit(2).execute()).data or []
+        replies.update({row["id"]: row for row in matches})
+    if len(replies) != 1:
+        return None
+    reply = next(iter(replies.values()))
+    body = re.sub(r"^\[(?:Procurment|Procurement) Agent\]\s*", "", reply["body"]).strip()
+    approvals = (db.supabase.table("commercial_action_intents").select("id,approved_message,guard_snapshot")
+                 .eq("client_id", client_id).eq("supplier_id", supplier_id).eq("action_type", "clarify_rfq")
+                 .lte("created_at", reply["created_at"]).order("created_at", desc=True).limit(100).execute()).data or []
+    matched = [row["id"] for row in approvals if body in {
+        row["approved_message"], (row.get("guard_snapshot") or {}).get("combined_follow_up"),
+    }]
+    if not matched:
+        return None
+    drafts = (db.supabase.table("pending_commercial_drafts").select("id,source_message_id,raw_message")
+              .eq("client_id", client_id).eq("supplier_id", supplier_id).eq("status", "abandoned")
+              .eq("extracted_facts->>closure_reason", "No clarification received")
+              .in_("clarification_approval_id", matched).limit(2).execute()).data or []
+    return drafts[0] if len(drafts) == 1 and len(matched) == 1 else None
 
 
 @router.post("/activation-gate")
@@ -738,10 +779,14 @@ def activation_gate(
     is_commercial = bool(commercial.search(normalized) or product_mentioned)
 
     paused = db.is_client_automation_paused(req.client_id)
+    late_draft = (_late_whatsapp_reply(req.client_id, supplier["id"], req.reply_to_message_id)
+                  if req.reply_to_message_id and not paused else None)
     if paused:
         decision, reason = "IGNORE", "client_automation_paused"
     elif not normalized:
         decision, reason = "IGNORE", "empty_message"
+    elif late_draft:
+        decision, reason = "ENGAGE", "quoted_reply_to_expired_clarification"
     elif is_greeting:
         decision, reason = "IGNORE", "greeting_wait_for_second_message"
     elif is_personal and not is_commercial:
@@ -750,7 +795,7 @@ def activation_gate(
         # Human-review flags alone never authorize procurement replies. A repeated
         # out-of-context inquiry must stay silent after its review row is created.
         decision, reason = "ENGAGE", "explicit_procurement_intent_with_context"
-    elif open_links or active_session or pending_clarification:
+    elif open_links or active_session or pending_clarification or waiting_drafts:
         decision, reason = "ENGAGE", "interpret_in_existing_procurement_context"
     elif is_commercial:
         decision, reason = "HUMAN_REVIEW", "procurement_intent_without_active_context"
@@ -789,9 +834,10 @@ def activation_gate(
             "name": supplier.get("name"),
             "phone_number": supplier.get("phone_number"),
         },
-        "has_procurement_state": has_procurement_state,
+        "has_procurement_state": bool(has_procurement_state or late_draft),
         "engagement_decision": decision,
         "engagement_reason": reason,
+        "late_clarification_context": late_draft,
         "allow_autonomous_reply": decision == "ENGAGE",
         "automation_paused": paused,
         "active_rfq_count": len(open_links),
@@ -1001,11 +1047,14 @@ def authorize_system_outbound(
     if db.is_client_automation_paused(req.client_id):
         return {"authorized": False, "reason": "automation_paused"}
     supplier = _get_supplier_for_client(req.client_id, None, req.phone_number)
-    clarification = db.supabase.rpc("claim_rfq_clarification", {
+    clarification_args = {
         "p_client_id": req.client_id, "p_supplier_id": supplier["id"], "p_body": req.message.strip(),
-    }).execute()
+    }
+    clarification = db.supabase.rpc("claim_rfq_clarification", clarification_args).execute()
     if clarification.data:
         return {"authorized": True, "purpose": "rfq_clarification"}
+    if db.supabase.rpc("claim_supplier_follow_up", clarification_args).execute().data:
+        return {"authorized": True, "purpose": "supplier_follow_up"}
     phone = re.sub(r"\D", "", req.phone_number or "")
     if not phone:
         return {"authorized": False, "reason": "invalid_recipient"}
@@ -1731,7 +1780,188 @@ def _saved_clarification_evidence(req):
         raise HTTPException(status_code=422, detail="Both messages must belong to this supplier; clarification must follow the original")
     if req.message.replace("\r\n", "\n").strip() != original["body"].replace("\r\n", "\n").strip():
         raise HTTPException(status_code=422, detail="Reprocess the unchanged saved original message")
-    return {"source_message_id": answer["id"], "message": answer["body"]}
+    return {"source_message_id": answer["id"], "message": answer["body"], "created_at": answer["created_at"]}
+
+
+def _quote_conversation_history(req: MultiItemSupplierQuoteRequest, rfq_ids: list[str]) -> tuple[list[dict], list[dict]]:
+    message_id = req.clarification_source_message_id or req.source_message_id
+    if not message_id:
+        return [], []
+    source = (
+        db.supabase.table("message_log").select("created_at")
+        .eq("id", message_id).eq("client_id", req.client_id)
+        .eq("supplier_id", req.supplier_id).eq("direction", "inbound")
+        .limit(1).execute()
+    ).data
+    if not source:
+        return [], []
+    history = db.get_supplier_conversation_history(
+        req.client_id, req.supplier_id, before=source[0]["created_at"],
+    )
+    # Keep complete messages. Stop at a large message rather than dropping
+    # its qualifiers and accidentally changing what a supplier said.
+    remaining_chars = 6000
+    recent = []
+    for message in reversed(history):
+        if message["id"] == req.source_message_id:
+            continue
+        if message["direction"] != "inbound" and message.get("status") != "sent":
+            continue
+        body = message.get("body") or ""
+        if len(body) > remaining_chars:
+            break
+        remaining_chars -= len(body)
+        recent.append({key: message.get(key) for key in ("id", "direction", "body")})
+    cutoff = source[0]["created_at"]
+    earlier = _prior_quote_evidence(req, rfq_ids, cutoff, recent)
+    return list(reversed(recent)), earlier
+
+
+def _prior_quote_evidence(req, rfq_ids, cutoff, recent):
+    """Summarize saved terms and recover source wording outside the recent chat."""
+    if not rfq_ids:
+        return []
+    quotes = (
+        db.supabase.table("quotes")
+        .select("id,rfq_id,source_message_id,price,quantity,delivery_time,is_available,variant_label")
+        .eq("supplier_id", req.supplier_id).in_("rfq_id", rfq_ids)
+        .lt("created_at", cutoff).order("created_at", desc=True).limit(30).execute()
+    ).data or []
+    recent_ids = {row["id"] for row in recent}
+    source_ids = sorted({row["source_message_id"] for row in quotes
+                         if row.get("source_message_id") and row["source_message_id"] not in recent_ids})
+    originals = []
+    if source_ids:
+        originals = (
+            db.supabase.table("message_log").select("id,body")
+            .eq("client_id", req.client_id).eq("supplier_id", req.supplier_id).eq("direction", "inbound")
+            .lt("created_at", cutoff).in_("id", source_ids).execute()
+        ).data or []
+    bodies = {row["id"]: row["body"] for row in originals if row.get("body")}
+    budget = 6000
+    for quote in quotes:
+        body = bodies.pop(quote.get("source_message_id"), None)
+        if body and len(body) <= budget:
+            quote["source_message"] = body
+            budget -= len(body)
+    return quotes
+
+
+def _sent_clarification_question(req, draft, answer):
+    approval = draft.get("clarification_approval_id")
+    claimed = draft.get("question_claimed_at")
+    if not approval or not claimed or not answer.get("created_at") or claimed > answer["created_at"]:
+        return None
+    intents = (db.supabase.table("commercial_action_intents").select("approved_message,created_at,guard_snapshot")
+               .eq("id", approval).eq("client_id", req.client_id).eq("supplier_id", req.supplier_id)
+               .eq("action_type", "clarify_rfq").eq("outcome", "APPROVE").limit(1).execute()).data
+    if not intents:
+        return None
+    intent = intents[0]
+    def conversation():
+        return (db.supabase.table("message_log").select("id,body,status,direction,created_at")
+                .eq("client_id", req.client_id).eq("supplier_id", req.supplier_id)
+                .gte("created_at", intent["created_at"]).lt("created_at", answer["created_at"]))
+
+    if req.reply_to_message_id:
+        rows = {}
+        for field in ("external_message_id", "external_alt_message_id"):
+            matches = (conversation().eq("direction", "outbound")
+                       .eq(field, req.reply_to_message_id).limit(2).execute()).data or []
+            rows.update({row["id"]: row for row in matches})
+        if len(rows) != 1:
+            return None
+        message = next(iter(rows.values()))
+    else:
+        # Without a native reply, even an unconfirmed intervening message
+        # makes the intended question uncertain.
+        messages = conversation().order("created_at", desc=True).limit(2).execute().data or []
+        if not messages or (len(messages) == 2 and messages[0]["created_at"] == messages[1]["created_at"]):
+            return None
+        message = messages[0]
+        if message.get("direction") != "outbound" or message.get("status") != "sent":
+            return None
+
+    def unprefixed(body):
+        return (body or "").strip().removeprefix("[Procurement Agent]").strip()
+
+    question = intent["approved_message"]
+    combined = (intent.get("guard_snapshot") or {}).get("combined_follow_up")
+    delivered = unprefixed(message["body"])
+    if combined and delivered == unprefixed(combined) and re.search(r"[?؟]", delivered.replace(question, "", 1)):
+        return None
+    if delivered in {unprefixed(question), unprefixed(combined)} - {""}:
+        return {"id": message["id"], "body": question}
+    return None
+
+
+def _clarification_products(wording, links, invitations):
+    """Identify distinctive names/specs or unambiguous numbers in the saved invitation."""
+    def words(value):
+        return {word for word in re.findall(r"[^\W_]+", value.casefold()) if any(c.isalpha() for c in word)}
+
+    evidence = words(wording)
+    names = {}
+    for row in links:
+        rfq = row["rfqs"]
+        names[str(rfq["id"])] = words(f"{rfq.get('product_name') or ''} {rfq.get('specs') or ''}")
+    matches = set()
+    for rfq_id, tokens in names.items():
+        others = set().union(*(terms for other, terms in names.items() if other != rfq_id))
+        if evidence & (tokens - others):
+            matches.add(rfq_id)
+    for number in re.findall(r"\b(?:item|line)\s*(?:no\.?\s*)?[#:]?\s*(\d+)\b", wording, re.I):
+        positions = [{str(item["rfq_id"]) for item in invite["items"] if item["item_position"] == int(number)}
+                     for invite in invitations]
+        if positions and len(positions[0]) == 1 and all(ids == positions[0] for ids in positions):
+            matches.update(positions[0])
+    return matches
+
+
+def _stated_aed_prices(text):
+    amount = r"(\d+(?:,\d{3})*(?:\.\d+)?)"
+    currency = r"(?:AED|dirhams?)"
+    prices = re.findall(r"\b" + currency + r"\s*" + amount + r"(?!\d|[.,]\d)", text, re.I)
+    prices += re.findall(r"(?<![\d.,])" + amount + r"\s*(?:" + currency + r"\b|/-)", text, re.I)
+    return {float(price.replace(",", "")) for price in prices}
+
+
+def _question_line(question, pending):
+    """A yes to one line cannot settle another line about the same product."""
+    prices = _stated_aed_prices(question)
+    eligible = set(range(len(pending)))
+    if prices:
+        eligible &= {i for i, line in enumerate(pending) if line.get("price") in prices}
+    named = set()
+    for i, line in enumerate(pending):
+        ref = (line.get("product_reference") or "").strip()
+        if ref and re.search(r"(?<!\w)" + re.escape(ref) + r"(?!\w)", question, re.I):
+            named.add(i)
+    if named:
+        eligible &= named
+    return next(iter(eligible)) if len(eligible) == 1 else None
+
+
+def _match_clarified_lines(items, pending):
+    """Keep the original terms. A parser can return one answer or repeat the whole draft."""
+    def terms(line):
+        return (line.get("price"), line.get("quantity"), line.get("delivery_time"),
+                line.get("variant_label"), line.get("is_available", True))
+
+    matches = {}
+    for item in items:
+        candidates = [i for i, saved in enumerate(pending) if terms(saved) == terms(item)]
+        if len(candidates) > 1:
+            candidates = [i for i in candidates if pending[i].get("product_reference")
+                          and pending[i]["product_reference"] == item.get("product_reference")]
+        if len(candidates) == 1:
+            index = candidates[0]
+            matches.setdefault(index, []).append(item)
+    # Two interpretations of the same source line need another clarification.
+    return [{**rows[0], "pending_index": index,
+             "supplier_final": pending[index].get("supplier_final", False),
+             "quality_notes": pending[index].get("quality_notes")}
+            for index, rows in matches.items() if len(rows) == 1]
 
 
 @router.post("/parse-multi-item-quotes")
@@ -1741,16 +1971,96 @@ def parse_multi_item_quotes(req: MultiItemSupplierQuoteRequest, x_openclaw_key: 
     _get_supplier_for_client(req.client_id, req.supplier_id, None)
     links = [x for x in db.get_open_rfqs_for_supplier(req.supplier_id) if (x.get("rfqs") or {}).get("client_id") == req.client_id]
     clarification = _saved_clarification_evidence(req)
-    evidence = _invitation_evidence(req.client_id, req.supplier_id, req.source_message_id, req.reply_to_message_id)
-    bundle_id = evidence[0]["bundle_id"] if req.reply_to_message_id and len(evidence) == 1 else None
+    pending_lines = []
+    if req.source_message_id:
+        rows = (
+            db.supabase.table("pending_commercial_drafts")
+            .select("id,status,candidate_rfq_ids,extracted_facts,answer_source_message_id,question_claimed_at,clarification_approval_id")
+            .eq("client_id", req.client_id).eq("supplier_id", req.supplier_id)
+            .eq("source_message_id", req.source_message_id).limit(1).execute()
+        ).data or []
+        if rows:
+            draft = rows[0]
+            facts = draft.get("extracted_facts") or {}
+            pending_lines = facts.get("unresolved_items") or []
+            if clarification and draft["status"] == "abandoned" and facts.get("closure_reason") == "No clarification received":
+                return {"status": "LATE_CLARIFICATION", "draft_id": draft["id"]}
+            replay = not clarification or req.clarification_source_message_id in facts.get("clarification_answers", [])
+            if draft["status"] != "awaiting_rfq_resolution" or (replay and draft.get("question_claimed_at")):
+                return {"status": "ALREADY_HANDLED", "recorded_items": facts.get("recorded_items", [])}
+            if pending_lines and replay:
+                return {"status": "CLARIFICATION_REQUIRED", "items": [],
+                        "resolved_items": facts.get("resolved_items", []), "unresolved_items": pending_lines,
+                        "bundle_id": facts.get("bundle_id"),
+                        "candidate_rfqs": [{"rfq_id": rfq_id} for rfq_id in draft["candidate_rfq_ids"]]}
+            if pending_lines:
+                allowed = {str(rfq_id) for rfq_id in draft["candidate_rfq_ids"]}
+                links = [row for row in links if str(row["rfqs"]["id"]) in allowed]
+                clarification = {**clarification, "unresolved_items": pending_lines,
+                                 "sent_question": _sent_clarification_question(req, draft, clarification)}
+    invitation_reply_id = None if clarification else req.reply_to_message_id
+    evidence = _invitation_evidence(req.client_id, req.supplier_id, req.source_message_id, invitation_reply_id)
+    bundle_id = evidence[0]["bundle_id"] if invitation_reply_id and len(evidence) == 1 else None
     if bundle_id:
         scoped_ids = {str(item["rfq_id"]) for item in evidence[0]["items"]}
         links = [row for row in links if str(row["rfqs"]["id"]) in scoped_ids]
-    if len(links) < 2:
+    if not links or (len(links) < 2 and not pending_lines):
         return {"status": "SINGLE_RFQ", "items": [], "bundle_id": bundle_id}
-    items = (parse_multi_rfq_quotes(req.message, links, evidence, clarification) or {}).get("items") or []
-    if not items:
+    analysis_links = links
+    if pending_lines:
+        active_ids = {str(link["rfqs"]["id"]) for link in links}
+        other_ids = [rfq_id for rfq_id in draft["candidate_rfq_ids"] if str(rfq_id) not in active_ids]
+        if other_ids:
+            accepted_links = (
+                db.supabase.table("rfq_suppliers")
+                .select("current_accepted_quote_id,rfqs(id,client_id,product_name,specs)")
+                .eq("supplier_id", req.supplier_id).in_("rfq_id", other_ids)
+                .not_.is_("current_accepted_quote_id", "null").execute()
+            ).data or []
+            analysis_links = links + [link for link in accepted_links
+                                      if (link.get("rfqs") or {}).get("client_id") == req.client_id]
+    recent, earlier_offers = _quote_conversation_history(
+        req, [str(link["rfqs"]["id"]) for link in analysis_links],
+    )
+    items = parse_multi_rfq_quotes(
+        req.message, analysis_links, evidence, clarification,
+        conversation_history=recent, earlier_offers=earlier_offers,
+    ).get("items") or []
+    if not items and not pending_lines:
         return {"status": "NO_ITEMS", "items": [], "bundle_id": bundle_id}
+    revisions = []
+    if pending_lines:
+        direct = _clarification_products(clarification["message"], analysis_links, evidence)
+        question = clarification.get("sent_question")
+        questioned = _clarification_products(question["body"], analysis_links, evidence) if question else set()
+        question_line = _question_line(question["body"], pending_lines) if question else None
+        supported = []
+        previous = {row["id"]: row for row in earlier_offers}
+        for item in items:
+            prior = previous.get(item.get("prior_quote_id"))
+            excerpt = (item.get("revision_excerpt") or "").strip()
+            candidate = item.get("candidate_rfq_id")
+            if not prior or not excerpt or excerpt not in clarification["message"]:
+                continue
+            if prior["rfq_id"] != candidate or _clarification_products(excerpt, analysis_links, evidence) != {candidate}:
+                continue
+            try:
+                validate_multi_rfq_quotes([item], [candidate])
+            except (AmbiguousSupplierQuote, ValueError, TypeError):
+                continue
+            if (_stated_aed_prices(excerpt) == {item.get("price")}
+                    and item["price"] != prior["price"] and item.get("variant_label") == prior["variant_label"]):
+                revisions.append(item)
+        for item in _match_clarified_lines([row for row in items if not row.get("prior_quote_id")], pending_lines):
+            candidate = item.get("candidate_rfq_id")
+            question_id = item.get("clarification_question_id")
+            if question_id:
+                if (question and question_id == question["id"] and questioned == {candidate}
+                        and item["pending_index"] == question_line):
+                    supported.append(item)
+            elif candidate in direct:
+                supported.append(item)
+        items = supported
     allowed_ids = [str(x["rfqs"]["id"]) for x in links]
     safe_items = []
     unresolved_items = []
@@ -1769,8 +2079,23 @@ def parse_multi_item_quotes(req: MultiItemSupplierQuoteRequest, x_openclaw_key: 
                 "price": raw.get("price"),
                 "quantity": raw.get("quantity"),
                 "delivery_time": raw.get("delivery_time"),
+                "is_available": raw.get("is_available", True),
+                "variant_label": raw.get("variant_label"),
+                "quality_notes": raw.get("quality_notes"),
+                "supplier_final": raw.get("supplier_final", False),
                 "reason": str(exc),
             })
+    if pending_lines:
+        answered = {item["pending_index"] for item in safe_items}
+        remaining = [line for index, line in enumerate(pending_lines) if index not in answered]
+        if not answered:
+            return {"status": "CLARIFICATION_INCOMPLETE", "items": [], "unresolved_items": remaining,
+                    "draft_id": draft.get("id"), "bundle_id": bundle_id}
+        revised_ids = [item["candidate_rfq_id"] for item in revisions]
+        revisions = [item for item in revisions if revised_ids.count(item["candidate_rfq_id"]) == 1
+                     and item["candidate_rfq_id"] not in {line["candidate_rfq_id"] for line in safe_items}]
+        return {"status": "CLARIFICATION_MAPPED", "items": safe_items, "revisions": revisions, "draft_id": draft.get("id"),
+                "pending_items": pending_lines, "unresolved_items": remaining, "bundle_id": bundle_id}
     if unresolved_items:
         return {
             "status": "CLARIFICATION_REQUIRED",
@@ -1780,18 +2105,20 @@ def parse_multi_item_quotes(req: MultiItemSupplierQuoteRequest, x_openclaw_key: 
             "bundle_id": bundle_id,
             "candidate_rfqs": [
                 {"rfq_id": row["rfqs"]["id"], "product_name": row["rfqs"].get("product_name"),
-                 "item_number": row["rfqs"].get("item_number")}
+                 "item_number": row["rfqs"].get("item_number"),
+                 "last_paid_price_hint": row["rfqs"].get("last_quote")}
                 for row in links
             ],
             "instruction": (
                 "Save the source message and all extracted facts in a pending commercial draft. "
-                "Ask one precise clarification for the unresolved line(s). Never repeat pricing "
-                "facts already captured. Record the batch only once every line is mapped."
+                "Ask one precise clarification for the unresolved line(s). A last_paid_price_hint can help phrase a question, never establish the match. Never repeat pricing "
+                "facts already captured. The process tool records verified lines without closing the draft."
             ),
         }
     distinct_ids = {item["candidate_rfq_id"] for item in safe_items}
+    status = "MAPPED" if len(distinct_ids) >= 2 else "SINGLE_RFQ"
     return {
-        "status": "MAPPED" if len(distinct_ids) >= 2 else "SINGLE_RFQ",
+        "status": status,
         "items": safe_items,
         "bundle_id": bundle_id,
         "source_message_id": req.source_message_id,
@@ -1800,27 +2127,48 @@ def parse_multi_item_quotes(req: MultiItemSupplierQuoteRequest, x_openclaw_key: 
 
 
 
+def _save_partial_supplier_reply(req: PendingCommercialDraftRequest):
+    if db.is_client_automation_paused(req.client_id):
+        raise HTTPException(status_code=409, detail="Tenant is in human-only pause mode.")
+    source = _resolve_quote_source(req.client_id, req.supplier_id, req.source_message_id, req.raw_message)
+    if not source:
+        raise HTTPException(status_code=422, detail="A saved inbound source is required.")
+    return db.supabase.rpc("save_supplier_reply_draft", {
+        "p_client_id": req.client_id, "p_supplier_id": req.supplier_id, "p_source_id": source,
+        "p_candidates": req.candidate_rfq_ids, "p_facts": req.extracted_facts,
+    }).execute().data
+
+
 @router.post("/process-multi-item-message")
 def process_multi_item_message(
     req: MultiItemSupplierQuoteRequest,
     x_openclaw_key: Optional[str] = Header(default=None),
 ):
-    """One safe tool call: parse the COMPLETE message and atomically persist it.
-
-    If any item is unresolved, save all known facts for targeted clarification
-    and DO NOT persist a misleading partial commercial batch.
-    """
+    """Save verified quote lines and keep unresolved lines open for clarification."""
     parsed = parse_multi_item_quotes(req, x_openclaw_key)
+    if parsed.get("status") == "LATE_CLARIFICATION":
+        flag_id = db.supabase.rpc("queue_late_supplier_clarification", {
+            "p_client_id": req.client_id, "p_supplier_id": req.supplier_id,
+            "p_draft_id": parsed["draft_id"], "p_answer_id": req.clarification_source_message_id,
+        }).execute().data
+        return {"status": "BUYER_REVIEW" if flag_id else "ALREADY_HANDLED", "flag_id": flag_id}
+    if parsed.get("status") == "ALREADY_HANDLED":
+        for rfq_id in {row["rfq_id"] for row in parsed.get("recorded_items", [])}:
+            buyer_quote_reviews.ensure_quantity_reviews(req.client_id, rfq_id, req.supplier_id)
+        return {"status": "ALREADY_HANDLED"}
     if parsed.get("status") == "CLARIFICATION_REQUIRED":
+        if not req.source_message_id:
+            raise HTTPException(status_code=422, detail="Persist inbound message first and supply its internal message_log UUID.")
         candidate_ids = [str(c["rfq_id"]) for c in parsed.get("candidate_rfqs") or []]
-        saved = save_pending_commercial_draft(
+        resolved_items = parsed.get("resolved_items") or []
+        saved = _save_partial_supplier_reply(
             PendingCommercialDraftRequest(
                 client_id=req.client_id,
                 supplier_id=req.supplier_id,
                 raw_message=req.message,
                 candidate_rfq_ids=candidate_ids,
                 extracted_facts={
-                    "resolved_items": parsed.get("resolved_items") or [],
+                    "resolved_items": resolved_items,
                     "unresolved_items": parsed.get("unresolved_items") or [],
                     "bundle_id": parsed.get("bundle_id"),
                 },
@@ -1828,23 +2176,53 @@ def process_multi_item_message(
                 reply_to_message_id=req.reply_to_message_id,
                 message_kind="multi_rfq_price_list",
             ),
-            x_openclaw_key,
         )
-        return {**parsed, "draft_id": (saved.get("draft") or {}).get("id")}
-    if parsed.get("status") != "MAPPED":
+        draft = saved.get("draft") or {}
+        if saved.get("outcome") == "ALREADY_HANDLED":
+            return {"status": "ALREADY_HANDLED", "draft_id": draft.get("id")}
+        facts = draft.get("extracted_facts") or {}
+        parsed["unresolved_items"] = facts.get("unresolved_items", parsed["unresolved_items"])
+        recording = saved.get("recording")
+        for line in (facts.get("recorded_items") or []):
+            buyer_quote_reviews.ensure_quantity_reviews(req.client_id, line["rfq_id"], req.supplier_id)
+        if draft.get("question_claimed_at"):
+            return {"status": "ALREADY_HANDLED", "draft_id": draft["id"]}
+        resolved_items = facts.get("resolved_items", resolved_items)
+        return {
+            **parsed, "resolved_items": resolved_items, "draft_id": draft.get("id"), "recording": recording,
+            "instruction": (
+                "Verified lines with a recording result are already saved. "
+                "Continue each saved offer independently and ask only about unresolved lines."
+            ),
+        }
+    if parsed.get("status") not in {"MAPPED", "CLARIFICATION_MAPPED"}:
         return parsed
     if not req.source_message_id:
         raise HTTPException(status_code=422, detail="Persist inbound message first and supply its internal message_log UUID.")
-    recorded = record_multi_item_quotes(
-        RecordMultiItemQuotesRequest(
-            client_id=req.client_id,
-            supplier_id=req.supplier_id,
-            source_message_id=req.source_message_id,
-            raw_message=req.message,
-            items=parsed["items"],
-        ),
-        x_openclaw_key,
+    quote_request = RecordMultiItemQuotesRequest(
+        client_id=req.client_id,
+        supplier_id=req.supplier_id,
+        source_message_id=req.source_message_id,
+        raw_message=req.message,
+        items=parsed["items"],
     )
+    if parsed["status"] == "CLARIFICATION_MAPPED":
+        recorded = _record_supplier_quote_lines(
+            quote_request, x_openclaw_key, complete=not parsed["unresolved_items"],
+            answer_id=req.clarification_source_message_id, pending_items=parsed["pending_items"],
+            **({"revisions": parsed["revisions"]} if parsed.get("revisions") else {}),
+        )
+        if recorded.get("status") == "already_handled":
+            return {"status": "ALREADY_HANDLED"}
+        if recorded.get("status") == "draft_changed":
+            raise HTTPException(status_code=409, detail="Another answer updated this draft. Reprocess this message.")
+        if recorded.get("unresolved_items"):
+            return {"status": "CLARIFICATION_REQUIRED", "draft_id": parsed["draft_id"], "items": [],
+                    "resolved_items": parsed["items"], "unresolved_items": recorded["unresolved_items"],
+                    "bundle_id": parsed.get("bundle_id"), "recording": recorded,
+                    "instruction": "Continue the saved offers. Ask only about the remaining lines."}
+        return {"status": "MULTI_RFQ_RECORDED", "bundle_id": parsed.get("bundle_id"), "recording": recorded}
+    recorded = record_multi_item_quotes(quote_request, x_openclaw_key)
     if req.clarification_source_message_id:
         db.supabase.table("pending_commercial_drafts").update({"answer_source_message_id": req.clarification_source_message_id}).eq("client_id", req.client_id).eq("supplier_id", req.supplier_id).eq("source_message_id", req.source_message_id).eq("status", "resolved").execute()
     return {"status": "MULTI_RFQ_RECORDED", "bundle_id": parsed.get("bundle_id"), "recording": recorded}
@@ -1918,7 +2296,7 @@ class RecordMultiItemQuotesRequest(BaseModel):
     supplier_id: str
     source_message_id: str
     raw_message: str
-    items: list[dict] = Field(min_length=2)
+    items: list[dict] = Field(min_length=1)
 
 
 @router.post("/record-multi-item-quotes")
@@ -1928,6 +2306,14 @@ def record_multi_item_quotes(req: RecordMultiItemQuotesRequest, x_openclaw_key: 
     Caller must first parse and validate all items. Retried message/RFQ pairs
     return existing rows; no supplier WhatsApp message is sent by this endpoint.
     """
+    return _record_supplier_quote_lines(req, x_openclaw_key, complete=True)
+
+
+def _record_supplier_quote_lines(
+    req: RecordMultiItemQuotesRequest, x_openclaw_key: Optional[str], *,
+    complete: bool, answer_id: Optional[str] = None, pending_items: Optional[list] = None,
+    revisions: Optional[list] = None,
+):
     _require_openclaw_key(x_openclaw_key)
     if db.is_client_automation_paused(req.client_id):
         raise HTTPException(status_code=409, detail="Tenant is in human-only pause mode.")
@@ -1951,7 +2337,7 @@ def record_multi_item_quotes(req: RecordMultiItemQuotesRequest, x_openclaw_key: 
             "quality_notes": original.get("quality_notes"),
             "is_available": item.is_available,
         })
-    if len(grouped) < 2:
+    if complete and not answer_id and len(grouped) < 2:
         raise HTTPException(status_code=422, detail="At least two distinct mapped RFQs are required.")
     # Ensure the source is a real inbound database message belonging to this tenant/supplier.
     source = (
@@ -1986,11 +2372,25 @@ def record_multi_item_quotes(req: RecordMultiItemQuotesRequest, x_openclaw_key: 
         ],
     }
     try:
-        saved = db.supabase.rpc("record_multi_rfqs_atomic", payload).execute()
+        if pending_items is not None:
+            answer_payload = {**payload, "p_answer_id": answer_id, "p_pending": pending_items,
+                              "p_indices": [line["pending_index"] for line in req.items]}
+            if revisions:
+                answer_payload["p_revisions"] = revisions
+            rpc = "apply_supplier_answer_with_revisions" if revisions else "apply_supplier_clarification_lines"
+            saved = db.supabase.rpc(rpc, answer_payload).execute()
+        elif complete and not answer_id:
+            saved = db.supabase.rpc("record_multi_rfqs_atomic", payload).execute()
+        else:
+            saved = db.supabase.rpc("record_supplier_quote_lines", {
+                **payload, "p_complete": complete, "p_answer_id": answer_id,
+            }).execute()
     except Exception as exc:
         raise HTTPException(status_code=409, detail="Atomic multi-RFQ quote recording failed.") from exc
     if not saved.data:
         raise HTTPException(status_code=409, detail="No quote records persisted.")
+    if saved.data.get("status") in {"already_handled", "draft_changed"}:
+        return saved.data
     # Recoverable/idempotent: quote persistence is complete before any decision is queued.
     for rfq_id in grouped:
         buyer_quote_reviews.ensure_quantity_reviews(req.client_id, rfq_id, req.supplier_id)

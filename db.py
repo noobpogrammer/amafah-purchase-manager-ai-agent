@@ -1002,7 +1002,10 @@ def get_message_by_event_key(event_key: str) -> dict | None:
         return None
 
 
-def get_supplier_conversation_history(client_id: str, supplier_id: str, limit: int = 10, exclude_message_id: str = None) -> list[dict]:
+def get_supplier_conversation_history(
+    client_id: str, supplier_id: str, limit: int = 10,
+    exclude_message_id: str = None, *, before: str = None,
+) -> list[dict]:
     """
     Fetches bounded chronological conversation history (oldest -> newest) for a supplier from message_log.
     """
@@ -1017,6 +1020,8 @@ def get_supplier_conversation_history(client_id: str, supplier_id: str, limit: i
         )
         if exclude_message_id:
             query = query.neq("id", exclude_message_id)
+        if before:
+            query = query.lt("created_at", before)
         res = query.order("created_at", desc=True).limit(limit).execute()
         return list(reversed(res.data or []))
     except Exception as ex:
