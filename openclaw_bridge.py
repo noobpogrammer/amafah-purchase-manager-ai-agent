@@ -1141,6 +1141,18 @@ def review_commercial_action(
                 "approved_message": None, "approval_id": None, "retryable": True}
     if not req.proposed_message or not req.proposed_message.strip() or len(req.proposed_message)>4000:
         return {"outcome":"RETRY", "feedback":"Supply proposed_message in the supplier's language, plus message_facts. The backend approves facts; it does not compose your reply.", "approved_message":None}
+    if action in {"ask", "clarify"} and not req.rfq_id:
+        return {
+            "outcome": "RETRY",
+            "feedback": (
+                "For an unresolved product, use clarify_rfq with the original saved inbound "
+                "source_message_id and raw_message. Omit rfq_id and quote_id and leave proposal "
+                "and message_facts empty. For a known product, provide its rfq_id."
+            ),
+            "approved_message": None,
+            "approval_id": None,
+            "retryable": True,
+        }
     if action == "clarify_rfq":
         if req.rfq_id or req.quote_id or req.message_facts:
             return {"outcome": "RETRY", "feedback": "RFQ clarification must omit rfq_id and quote_id; do not guess a product to ask which product is meant.", "approved_message": None, "approval_id": None}
@@ -1153,6 +1165,29 @@ def review_commercial_action(
         source = _resolve_quote_source(req.client_id, req.supplier_id, req.source_message_id, req.raw_message)
         if not source:
             return {"outcome": "RETRY", "feedback": "Log the inbound message and supply source_message_id and raw_message. Clarification must be linked to its saved message.", "approved_message": None}
+        drafts = (
+            db.supabase.table("pending_commercial_drafts")
+            .select("raw_message,extracted_facts,question_claimed_at")
+            .eq("client_id", req.client_id).eq("supplier_id", req.supplier_id)
+            .eq("status", "awaiting_rfq_resolution").eq("source_message_id", source)
+            .limit(2).execute()
+        ).data or []
+        draft = drafts[0] if len(drafts) == 1 else {}
+        facts = draft.get("extracted_facts") or {}
+        if (
+            facts.get("resolved_items")
+            and facts.get("unresolved_items")
+            and "initial_recording" not in facts
+            and not draft.get("question_claimed_at")
+        ):
+            # A pre-Step-1 draft can hold verified lines without quote rows.
+            # Reuse the normal intake path and its idempotent recording RPC.
+            process_multi_item_message(MultiItemSupplierQuoteRequest(
+                client_id=req.client_id,
+                supplier_id=req.supplier_id,
+                message=draft["raw_message"],
+                source_message_id=source,
+            ), x_openclaw_key)
         result = db.supabase.rpc("prepare_rfq_clarification", {
             "p_client_id": req.client_id, "p_supplier_id": req.supplier_id, "p_source_id": source,
             "p_candidates": candidates, "p_facts": req.assessment.get("extracted_facts", {}), "p_issue_question": True, "p_message": req.proposed_message.strip(),

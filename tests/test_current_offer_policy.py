@@ -175,6 +175,54 @@ def test_unclear_product_can_ask_without_assigning_rfq(review_env):
     assert result['changes_commercial_records'] is False
 
 
+@pytest.mark.parametrize("action", ["ask", "clarify"])
+def test_unknown_product_retry_returns_exact_tool_arguments(review_env, action):
+    b, _, _, _, fake, _ = review_env
+    result = b.review_commercial_action(b.CommercialActionReviewRequest(
+        client_id="c", supplier_id="s", action_type=action, proposed_message="Ceiling or wall fan?",
+    ))
+
+    assert result["outcome"] == "RETRY"
+    assert result["retryable"]
+    assert "clarify_rfq" in result["feedback"] and "source_message_id" in result["feedback"]
+    assert result["approved_message"] is None
+    fake.rpc.assert_not_called()
+
+
+@pytest.mark.parametrize("draft_state", ["legacy", "recorded", "claimed", "other_supplier"])
+def test_clarification_retries_intake_only_for_an_unrecorded_owned_draft(review_env, draft_state):
+    b, _, _, tables, fake, _ = review_env
+    original = "Panels unavailable. Floodlights AED 26 after four days. Fans AED 105, two available."
+    facts = {"resolved_items": [{"rfq_id": "r"}], "unresolved_items": [{"excerpt": "Fans AED 105"}]}
+    if draft_state == "recorded":
+        facts["initial_recording"] = {"quotes": [{"id": "saved"}]}
+    tables["pending_commercial_drafts"] = [{
+        "status": "awaiting_rfq_resolution", "source_message_id": "source", "client_id": "c",
+        "supplier_id": "other" if draft_state == "other_supplier" else "s",
+        "raw_message": original, "extracted_facts": facts,
+        "question_claimed_at": "2026-12-06T09:00:00Z" if draft_state == "claimed" else None,
+    }]
+    fake.rpc.return_value.execute.return_value.data = {"outcome": "APPROVE"}
+    with (
+        patch.object(b.db, "is_client_automation_paused", return_value=False),
+        patch.object(b, "_resolve_quote_source", return_value="source"),
+        patch.object(b.db, "get_open_rfqs_for_supplier", return_value=[{"rfqs": {"id": "r", "client_id": "c"}}]),
+        patch.object(b, "process_multi_item_message") as intake,
+    ):
+        b.review_commercial_action(b.CommercialActionReviewRequest(
+            client_id="c", supplier_id="s", action_type="clarify_rfq", source_message_id="source",
+            raw_message=original, proposed_message="Ceiling or wall fan?",
+        ))
+
+    if draft_state == "legacy":
+        intake.assert_called_once()
+        assert intake.call_args.args[0].message == original
+        assert intake.call_args.args[0].source_message_id == "source"
+    else:
+        intake.assert_not_called()
+    assert fake.rpc.call_args.args[0] == "prepare_rfq_clarification"
+
+
 def test_clarification_cannot_smuggle_selected_quote(review_env):
     b=review_env[0]
     result=b.review_commercial_action(b.CommercialActionReviewRequest(client_id='c',supplier_id='s',rfq_id='r',action_type='clarify_rfq'))
